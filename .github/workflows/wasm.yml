@@ -61,13 +61,35 @@ jobs:
       # src/program.rs is deny-by-default and fails the run before any of
       # this change's code is reached). A lint gate is a separate cleanup
       # of native code; the gates for the wasm build are the build itself
-      # and the two test steps below.
+      # and the test steps below.
 
       - name: Facade + engine tests (host target)
         run: cargo test --no-default-features --features wasm --lib
+
+      # The C ABI (src/capi.rs) is plain `extern "C"` over the same engine,
+      # so its unit tests run on the host target through the raw exports.
+      - name: C ABI unit tests (host target)
+        run: cargo test --no-default-features --features capi --lib capi
 
       # The source-string engine is native code the facade projects; its
       # own suite runs with the default features (it needs the vendored
       # corpus maps only, no sibling checkout).
       - name: Engine suite (native)
         run: cargo test --release --test engine
+
+      # The acceptance test for the C ABI: the built modules instantiated
+      # in wasmtime (the way wasmtime-rb / wasmtime-py embed them), the
+      # vendored corpus and random inputs replayed against the native
+      # engine, the shipped JS module through its C exports. The one build
+      # path produces both modules; the golden-capture leg needs a sibling
+      # maps checkout and skips here, as tests/engine.rs does.
+      - name: Install wasm-pack
+        uses: taiki-e/install-action@v2
+        with:
+          tool: wasm-pack
+
+      - name: Build both wasm modules
+        run: tools/wasm/build.sh wasm
+
+      - name: C ABI in wasmtime
+        run: cargo test --no-default-features --features capi --test wasm_capi -- --nocapture
