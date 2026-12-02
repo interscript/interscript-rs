@@ -128,20 +128,31 @@ epic (rs#61): the fast engine (rs#62) made consumable everywhere.
   tolerant with a report.
 - `src/wasm.rs` (feature `wasm`) — the wasm-bindgen facade: `Engine` plus
   module-level `loadBundle` / `transliterate` / `runMapTests` /
-  `mapDependencies`. `wasm-opt -Oz`, **2.42 MiB** (912 KiB gzip).
+  `mapDependencies`. `wasm-opt -Oz`, **2.43 MiB** (gzip in
+  [tools/wasm/README.md](tools/wasm/README.md)).
+- `src/capi.rs` (feature `capi`) — the same engine behind a **C ABI**
+  (`iscrs_*`, `extern "C"`), for hosts that embed the module in wasmtime
+  rather than JavaScript: Ruby (interscript-ruby#886), Python
+  (interscript-py#59). Same build produces `capi/engine_capi.wasm`
+  (no glue) alongside the JS module, which carries the exports too.
+  `tests/wasm_capi.rs` instantiates it in wasmtime and replays the
+  golden capture — 16 322 rows, 0 deltas against the native engine.
 - `iscrs bundle` packs the artifact (map sources, verbatim) — the
   measured decision to ship sources rather than pre-parsed documents, the
   cold-start numbers and the workerd 128 MB budget arithmetic are in
   [tools/wasm/README.md](tools/wasm/README.md).
 - Parity is recorded, not asserted: 200 golden rows through native CLI,
   Node, headless Chromium and workerd — one sha256 on all four
-  (`tools/wasm-parity/parity.mjs`).
+  (`tools/wasm-parity/parity.mjs`); the C ABI in wasmtime joins that
+  table (`tools/wasm-parity/capi-vs-bindgen.mjs`).
 
 ```
-tools/wasm/build.sh                                # build ./wasm (gitignored)
+tools/wasm/build.sh                                # build ./wasm (gitignored): JS module + capi/engine_capi.wasm
 node tools/wasm-parity/parity.mjs all              # native vs node vs browser vs workerd
 node tools/wasm-parity/coldstart.mjs --maps 50     # cold start + linear memory
+node tools/wasm-parity/capi-vs-bindgen.mjs random  # the C ABI in wasmtime vs the JS glue, byte for byte
 cargo test --release --test engine                 # the engine, natively
+cargo test --no-default-features --features capi --test wasm_capi   # the C ABI, in wasmtime
 ```
 
 ## Reviewer commands
