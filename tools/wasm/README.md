@@ -448,8 +448,9 @@ reported failure, through the C ABI as natively (the load reports are
 compared name for name), and the 200-row parity subset hashed over the
 C-ABI stream is `ad07c5a262f68abc41490e016543b4ddfd60d1c77df531396e2abc87c67eef18`
 — the sha of the four runners above, and of the same subset replayed
-through the bindgen glue. The only import reached on any of these legs
-is `getRandomValues`, once per bundle load.
+through the bindgen glue. The only import reached, on the legs that
+record it (the vendored corpus, the whole corpus, and the shipped JS
+module's C exports), is `getRandomValues`, once per bundle load.
 
 Reproduce:
 
