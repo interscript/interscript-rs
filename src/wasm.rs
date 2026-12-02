@@ -6,8 +6,9 @@
 //! browser, a worker isolate, workerd and Node. Every call delegates to
 //! the same parse/build/execute pipeline the native CLI uses; the
 //! determinism claim is not asserted here, it is RECORDED — see
-//! `tools/wasm-parity/README.md` for the native-vs-Node-vs-workerd
-//! vs-browser byte-identity runs and their shas.
+//! `tools/wasm/README.md` (Parity) for the native-vs-Node-vs-browser
+//! vs-workerd byte-identity runs and their shas, and
+//! `tools/wasm-parity/parity.mjs` for the harness that produces them.
 //!
 //! Two surfaces, one engine:
 //!
