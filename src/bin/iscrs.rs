@@ -50,6 +50,9 @@ fn usage() -> String {
   parse <file-or-dir>...
   parse-all [--root DIR]
   maps-fetch <version> [--dest DIR]   # fetch + verify + unpack the maps corpus release
+  bundle [-o FILE] [map_id...]        # self-contained map bundle (dependency
+                                      # closure; no ids = the whole load path) for
+                                      # the wasm / source-string engine
   capture [-o FILE] [--root DIR] [--reverse] [--map-dir DIR]
                                       # golden capture (jsonl); --reverse
                                       # captures the reversed documents
@@ -177,6 +180,10 @@ fn run(args: &[String]) -> Result<(), CliError> {
             )?;
             println!("{out}");
         }
+        // The packer side of the wasm artifact channel: the load path
+        // (or a map subset plus its dependency closure) as one
+        // self-contained document `@interscript/engine-wasm` loads.
+        "bundle" => return cmd_bundle(rest, &load_path).map_err(CliError::from),
         "test" => {
             if rest.is_empty() {
                 return Err(CliError::Usage("usage: test <map_id>...".into()));
@@ -344,6 +351,51 @@ fn run(args: &[String]) -> Result<(), CliError> {
     Ok(())
 }
 
+/// `iscrs bundle [-o FILE] [map_id...]` — the packer side of the wasm
+/// artifact channel: the load path (or the named maps plus their
+/// dependency closure) as one self-contained
+/// `{"format":"interscript-isc-bundle",...}` document that
+/// `@interscript/engine-wasm` (`loadBundle`) and `Engine::load_bundle`
+/// read. Sources are copied verbatim, so a bundled map is byte-identical
+/// to the file the filesystem runtime parses.
+///
+/// stdout by default (composable: `iscrs bundle foo > foo.json`), `-o`
+/// for a file. `--json` prints a one-line summary instead of the bundle.
+fn cmd_bundle(rest: &[String], load_path: &[PathBuf]) -> interscript_rs::Result<()> {
+    let mut out_path: Option<PathBuf> = None;
+    let mut roots: Vec<String> = Vec::new();
+    let mut it = rest.iter();
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "-o" | "--out" => {
+                let value = it
+                    .next()
+                    .ok_or_else(|| Error::Io("usage: bundle [-o FILE] [map_id...]".into()))?;
+                out_path = Some(PathBuf::from(value));
+            }
+            other if other.starts_with("--") => {
+                return Err(Error::Io(format!("unknown option {other}")));
+            }
+            other => roots.push(other.to_string()),
+        }
+    }
+
+    let bundle = interscript_rs::locate::collect_bundle(load_path, &roots)?;
+    let json = bundle.to_json()?;
+    let bytes = json.len();
+    match out_path {
+        Some(path) => std::fs::write(&path, json).map_err(|e| {
+            Error::Io(format!("{}: {e}", path.display()))
+        })?,
+        None => println!("{json}"),
+    }
+    eprintln!(
+        "bundle: {} maps, {bytes} bytes ({})",
+        bundle.maps.len(),
+        if roots.is_empty() { "whole load path" } else { "named roots + dependency closure" }
+    );
+    Ok(())
+}
 fn list_isc(root: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
     collect_isc(root, &mut out);

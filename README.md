@@ -49,13 +49,20 @@ src/item.rs           Item model (Node::Item parity)
 src/stdlib.rs         Stdlib parity: primitives, boundary, funcalls
 src/interpreter.rs    stage executor (parallel / sequential / run / funcall passes)
 src/program.rs        compiled rule programs + backtracking VM (no host regex engine)
-src/locate.rs         map resolution over the load path
+src/engine.rs         source-string runtime: map SOURCES in, no fs/env/paths
+                      (Bundle artifact, Engine, dependency-first loading)
+src/wasm.rs           wasm32 facade over the engine (@interscript/engine-wasm,
+                      feature `wasm`)
+src/locate.rs         map resolution over the load path (+ the bundle packer)
 src/bin/iscrs.rs      CLI
+tools/wasm/           the npm package: build script, manifest, README
+tools/wasm-parity/    cross-host parity harness + cold-start measurement
 tests/corpus/         vendored semantics maps (Ruby-verified expectations;
                       rs-wf-*.isc pin the ISC-WF-1 constructs)
 tests/semantics.rs    semantics suite
 tests/wf1.rs          ISC-WF-1 suite (expansion/merge/guard semantics)
 tests/corpus_sweep.rs corpus integration (sibling maps checkout)
+tests/engine.rs       the source-string engine vs the filesystem runtime
 ```
 
 Dependencies: `parsanol` (path pin — the same local checkout the
@@ -97,6 +104,9 @@ iscrs parse-all [--root DIR] [--json]                  # parse sweep
 iscrs grammar-test                                     # the .parg embedded suite
 iscrs infer <artifact_zip_or_model_id> <string>        # IMF v1 greedy decode (ort)
 iscrs conformance <fixture_file_or_dir> [<artifact_dir>]  # frozen vectors, byte-exact
+iscrs bundle [-o FILE] [map_id...]                       # self-contained map bundle
+                                                       # (dependency closure; no ids =
+                                                       # the whole load path)
 ```
 
 Load path: `--maps DIR` (repeatable), else `$ISCRS_MAPS`
@@ -104,6 +114,35 @@ Load path: `--maps DIR` (repeatable), else `$ISCRS_MAPS`
 (`../maps/maps` + `../maps/libs`). Resolution order per directory is
 `.isc` then `.iml` then `.imp` — `Interscript.locate` parity;
 legacy `.imp` maps are rejected with a clear error.
+
+## WebAssembly: `@interscript/engine-wasm`
+
+The engine ships as a wasm32-unknown-unknown module behind a
+**source-string API** — no fs, no env, no paths — so the same binary runs
+in a browser, a worker isolate, workerd and Node. Phase 1 of the core-engine
+epic (rs#61): the fast engine (rs#62) made consumable everywhere.
+
+- `src/engine.rs` — `Engine`/`Bundle`: the same `parse_isc` → `build` →
+  `execute_stage_pub` pipeline the filesystem `Runtime` runs, over map
+  sources instead of a load path. Dependency-first bundle loading, per-map
+  tolerant with a report.
+- `src/wasm.rs` (feature `wasm`) — the wasm-bindgen facade: `Engine` plus
+  module-level `loadBundle` / `transliterate` / `runMapTests` /
+  `mapDependencies`. `wasm-opt -Oz`, **2.42 MiB** (912 KiB gzip).
+- `iscrs bundle` packs the artifact (map sources, verbatim) — the
+  measured decision to ship sources rather than pre-parsed documents, the
+  cold-start numbers and the workerd 128 MB budget arithmetic are in
+  [tools/wasm/README.md](tools/wasm/README.md).
+- Parity is recorded, not asserted: 200 golden rows through native CLI,
+  Node, headless Chromium and workerd — one sha256 on all four
+  (`tools/wasm-parity/parity.mjs`).
+
+```
+tools/wasm/build.sh                                # build ./wasm (gitignored)
+node tools/wasm-parity/parity.mjs all              # native vs node vs browser vs workerd
+node tools/wasm-parity/coldstart.mjs --maps 50     # cold start + linear memory
+cargo test --release --test engine                 # the engine, natively
+```
 
 ## Reviewer commands
 

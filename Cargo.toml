@@ -9,6 +9,25 @@ license = "BSD-3-Clause"
 repository = "https://github.com/interscript/interscript-rs"
 homepage = "https://www.interscript.org"
 
+# The transitive map engine is the WHOLE dependency set of a wasm32
+# build: everything below is either always on (parse + execute) or
+# feature-gated behind a native-only capability. `--no-default-features
+# --features wasm` is the wasm32-unknown-unknown build (src/wasm.rs).
+[features]
+default = ["ml", "fetch"]
+# IMF v1: artifact zips, the models.yaml index, ONNX Runtime inference.
+# Native-only — `ort` links the onnxruntime C library, which has no
+# wasm32-unknown-unknown build.
+ml = ["dep:sha2", "dep:serde_yaml", "dep:zip", "dep:ureq", "dep:ort"]
+# The maps-corpus download channel (maps-fetch, the registry's §2
+# install path). Native-only — `ureq` over rustls pulls `ring`, which
+# has no wasm32-unknown-unknown build.
+fetch = ["dep:sha2", "dep:flate2", "dep:tar", "dep:ureq"]
+# The wasm-bindgen facade (src/wasm.rs). Compiles for the host target
+# too, so the facade's own tests run under `cargo test --features wasm`
+# without a wasm runtime.
+wasm = ["dep:wasm-bindgen", "dep:js-sys", "dep:console_error_panic_hook"]
+
 [dependencies]
 # The ISC grammar compiler + PEG engine (grammar/isc.parg compiles through
 # this). Pinned to the 0.19.8 crates.io release the grammar, corpus
@@ -25,27 +44,29 @@ unicode-general-category = "1.1.0"
 unicode-normalization = "0.1"
 # IMF v1 artifact integrity (interscript-models SPEC.md C2/C3): the
 # whole-artifact digest and every .onnx member digest are sha256.
-sha2 = "0.11"
+sha2 = { version = "0.11", optional = true }
 # IMF v1 artifacts are zips (metadata.yaml + encoder.onnx + decoder.onnx).
 # Deflate-only: released artifacts compress members with DEFLATE and the
 # SPEC requires no other codec; every other zip feature is dead weight.
-zip = { version = "9.3", default-features = false, features = ["deflate"] }
+zip = { version = "9.3", default-features = false, features = ["deflate"], optional = true }
 # maps-fetch: the maps corpus releases are .tar.gz (git archive) — gzip
 # stream decode + tar unpack into a load-path directory.
-flate2 = "1"
-tar = "0.4"
+flate2 = { version = "1", optional = true }
+tar = { version = "0.4", optional = true }
 # metadata.yaml (the in-artifact manifest) and models.yaml (the index)
 # are YAML mappings; serde_yaml is the minimal-parser choice (libyaml
-# core, no codegen runtime beyond serde itself).
+# core, no codegen runtime beyond serde itself). The map engine itself
+# needs none of it — the wasm build carries no YAML.
 serde = { version = "1", features = ["derive"] }
-serde_yaml = "0.9"
+serde_yaml = { version = "0.9", optional = true }
 # The frozen conformance vectors files (interscript-models/conformance/)
-# are JSON documents.
+# are JSON documents, and so are map bundles (`engine::Bundle`) and the
+# `--json` sweep output — always on.
 serde_json = "1"
 # SPEC §2: artifacts not yet in the cache are fetched from the index's
 # URL channel (GitHub Releases assets or file:// mirrors) and verified
 # before installation. Sync client; rustls keeps it free of OpenSSL.
-ureq = { version = "3.1", default-features = false, features = ["rustls"] }
+ureq = { version = "3.1", default-features = false, features = ["rustls"], optional = true }
 # ONNX Runtime inference for IMF v1 artifacts (the WO14 b-leg): the
 # encoder/decoder graphs run through the same onnxruntime the Python
 # reference loader uses. ort 2.0.0-rc.15 (the current 2.0-line
@@ -60,12 +81,30 @@ ort = { version = "2.0.0-rc.15", default-features = false, features = [
     "download-binaries",
     "tls-rustls",
     "copy-dylibs",
-] }
+], optional = true }
+
+# The wasm facade (feature `wasm`) — see src/wasm.rs. `js-sys` is for
+# the string-array returns; wasm-bindgen has no `Vec<String>` ABI.
+wasm-bindgen = { version = "0.2", optional = true }
+js-sys = { version = "0.3", optional = true }
+console_error_panic_hook = { version = "0.1", optional = true }
 
 [lib]
 name = "interscript_rs"
 path = "src/lib.rs"
 
+# The CLI drives the IMF and maps-fetch commands, so it needs both
+# native-only features; `--no-default-features` builds the LIBRARY alone
+# (the wasm32 build) and skips this target instead of failing.
 [[bin]]
 name = "iscrs"
 path = "src/bin/iscrs.rs"
+required-features = ["ml", "fetch"]
+
+# wasm-pack reads this for the `@interscript/engine-wasm` build
+# (.github/workflows/wasm-publish.yml). `-Oz`: the engine's hot path is
+# already an allocation-free VM, and the artifact is fetched on every
+# cold start of a worker — bytes bought more than nanoseconds here
+# (the -O3/-Oz measurements live in tools/wasm-parity/README.md).
+[package.metadata.wasm-pack.profile.release]
+wasm-opt = ["-Oz"]

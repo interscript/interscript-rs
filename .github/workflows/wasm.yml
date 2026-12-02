@@ -1,0 +1,73 @@
+name: WASM
+
+# The wasm32 build + facade, on every change that can affect it: compile,
+# clippy, and run the facade's tests on the HOST target (the `wasm` feature
+# compiles natively, so `cargo test --features wasm` needs no wasm runtime).
+# The cross-host byte-parity demonstration is a local harness
+# (tools/wasm-parity/) — it needs the maps corpus and a browser.
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '**.rs'
+      - 'Cargo.toml'
+      - 'tools/wasm/**'
+      - 'tools/wasm-parity/**'
+      - '.github/workflows/wasm.yml'
+  pull_request:
+    paths:
+      - '**.rs'
+      - 'Cargo.toml'
+      - 'tools/wasm/**'
+      - 'tools/wasm-parity/**'
+      - '.github/workflows/wasm.yml'
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  wasm:
+    name: wasm32 build + facade tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Cache cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: wasm32
+
+      # The transitive map engine is the whole dependency set of a wasm32
+      # build: `ml` (ONNX Runtime) and `fetch` (rustls/ring) are
+      # native-only and must stay off.
+      - name: Build for wasm32
+        run: >
+          cargo build --target wasm32-unknown-unknown --release
+          --no-default-features --features wasm --lib
+
+      # Advisory, not a gate: the crate carries pre-existing clippy debt
+      # (7 warnings under this feature set, in builder/document/program/
+      # stdlib). Turning this into `-D warnings` is a separate cleanup —
+      # until then the hard gates are the build and the two test steps.
+      - name: Clippy (wasm feature)
+        run: cargo clippy --no-default-features --features wasm --lib
+
+      - name: Facade + engine tests (host target)
+        run: cargo test --no-default-features --features wasm --lib
+
+      # The source-string engine is native code the facade projects; its
+      # own suite runs with the default features (it needs the vendored
+      # corpus maps only, no sibling checkout).
+      - name: Engine suite (native)
+        run: cargo test --release --test engine
