@@ -1,0 +1,1669 @@
+//! Compiled rule programs and the backtracking VM — the Phase-0
+//! matcher (interscript-rs#59).
+//!
+//! The interpreter this replaces was a CPS walk over the `Item` tree:
+//! every literal compare materialized a `Vec<char>`, every sequence
+//! step cloned the tail of the tree (`rest.to_vec()`), every capture
+//! group cloned a snapshot, and the parallel trie was rebuilt per
+//! string. A 10 s sample of the golden capture put two thirds of the
+//! CPU in the allocator. Every `Sub` is now compiled ONCE per document
+//! into a flat instruction program (`Compiler`) and executed by a
+//! backtracking VM (`Vm`) with an explicit choice stack — zero
+//! allocations on the match path, no host regex engine.
+//!
+//! The exploration ORDER is the interpreter's, exactly, so the
+//! observable semantics (and the golden capture) are unchanged:
+//! * `any(...)` is ordered choice — the first entry whose continuation
+//!   accepts wins (`Split` chains);
+//! * `maybe`/`some` are greedy with give-back; `some` requires at least
+//!   one consuming iteration and rejects zero-width iterations
+//!   (`Mark`/`Moved` scratch slots);
+//! * a capture group is a restore point: when its continuation fails,
+//!   every slot write since its entry is undone (`Guard` frame +
+//!   undo log) — and ONLY capture groups restore; a plain `Split`
+//!   backtracking does not, which is what lets captures made inside a
+//!   lookaround persist the way the interpreter's did;
+//! * constraints are `Look` instructions: a lookbehind is a scan over
+//!   the starts that can reach the current position (bounded by the
+//!   item's maximum match length — the unbounded `some`/`ref` cases
+//!   fall back to the full scan the interpreter always did), a
+//!   lookahead a single anchored run; `not_before`/`not_after` fail the
+//!   path on a hit;
+//! * a sticky error (`Err`) aborts the match with that error, as the
+//!   interpreter's recorded-error channel did.
+//!
+//! Two precomputed side tables keep the parallel pass from running
+//! the VM for rules that cannot match at a position: `FirstChars`
+//! (the set of chars a rule can consume first, or "unknown") buckets
+//! the megaregexp order by first char, and the per-`Sub` `max_length` /
+//! `from_key` replace the per-pass recomputation.
+
+use crate::document::{Document, Sub, SubTo};
+use crate::error::{Error, Result};
+use crate::item::Item;
+use crate::stdlib::{ruby_strip_set, swapcase, Prim};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::rc::Rc;
+
+const MAX_ALIAS_DEPTH: usize = 64;
+
+// ----------------------------------------------------------------------
+// Instructions
+// ----------------------------------------------------------------------
+
+/// One VM instruction. `Split`/`Jmp` targets are absolute indices
+/// into the rule's instruction vector.
+#[derive(Debug, Clone)]
+pub(crate) enum Inst {
+    /// Single literal char.
+    Char(char),
+    /// Literal char run (two or more): a slice of the rule's `runs`.
+    Chars { start: u32, len: u32 },
+    /// Character-class primitive (word, digit, any_character, ...).
+    Class(Prim),
+    /// Inclusive codepoint range.
+    Range(char, char),
+    /// Zero-width assertion (boundary, non_boundary, line_start/end).
+    Assert(Prim),
+    /// Ordered choice: continue at `.0`; on failure resume at `.1`.
+    Split(u32, u32),
+    Jmp(u32),
+    /// Capture group open: a restore point plus the slot start write.
+    Open(usize),
+    /// Capture group close: the slot end write.
+    Close(usize),
+    /// Backreference to a capture slot (fails when unparticipated).
+    Ref(usize),
+    /// Lookaround: run the sub-program at `pc` from the current
+    /// position. `behind` = right-anchored scan over starts (bounded
+    /// by `max_len`, `u32::MAX` = unbounded), `neg` = fail the path
+    /// on a hit.
+    Look { pc: u32, behind: bool, neg: bool, max_len: u32 },
+    /// scratch[slot] = pos (loop bookkeeping).
+    Mark(u32),
+    /// Fail when pos == scratch[slot]: the `some` zero-width-iteration
+    /// guard and its "consumed at least once" exit check.
+    Moved(u32),
+    /// Unconditional failure (an empty `any()`, the `none` primitive).
+    Fail,
+    /// Record `errors[idx]` and abort the whole match (a side table
+    /// keeps the instruction word at 16 bytes).
+    Err(u32),
+    /// Accept (the continuation's after/not_after checks precede it).
+    Match,
+}
+
+// The instruction word is the per-rule memory floor (the corpus
+// compiles to ~2.2M instructions across 311k rules): errors live in a
+// per-rule side table and the lookaround bound packs into a u32 so a
+// word stays at 16 bytes.
+const _: () = assert!(std::mem::size_of::<Inst>() <= 16);
+
+/// The precompiled `to` side: `build_item(to, :str)` + the gsub escape
+/// decoding, resolved once into segments so a match emits by copy.
+#[derive(Debug, Clone)]
+enum Replacement {
+    Upcase,
+    Downcase,
+    Reverse,
+    Strip,
+    Swapcase,
+    Segs(Vec<RepSeg>),
+}
+
+#[derive(Debug, Clone)]
+enum RepSeg {
+    Lit(String),
+    /// `\N` — an unparticipated group emits nothing.
+    Group(usize),
+    /// `\0` / `\&` — the whole match.
+    Whole,
+}
+
+/// The set of chars a rule can consume FIRST. `Any` = cannot prefilter
+/// (an empty match, a backreference or a sticky error is reachable
+/// before any consumption).
+#[derive(Debug, Clone)]
+pub(crate) enum FirstChars {
+    Any,
+    Ranges(Box<[(char, char)]>),
+}
+
+impl FirstChars {
+    pub(crate) fn is_any(&self) -> bool {
+        matches!(self, FirstChars::Any)
+    }
+
+    pub(crate) fn contains(&self, c: char) -> bool {
+        match self {
+            FirstChars::Any => true,
+            FirstChars::Ranges(rs) => rs.iter().any(|(lo, hi)| *lo <= c && c <= *hi),
+        }
+    }
+}
+
+/// A `Sub` compiled for execution (cached per document, see
+/// `Document::compiled_rule`).
+pub(crate) struct CompiledRule {
+    insts: Vec<Inst>,
+    /// Literal char runs (`Inst::Chars` slices), one arena per rule.
+    runs: Vec<char>,
+    /// The sticky errors `Inst::Err` indexes.
+    errors: Vec<Error>,
+    /// Capture slots (group_count + 1).
+    slots: u32,
+    /// Scratch slots for `some` loops.
+    scratch: u32,
+    /// The deterministic parallel sort key (`Sub#max_length`).
+    pub(crate) max_length: usize,
+    /// W3 `when` guards.
+    when: Vec<String>,
+    /// The `to` side. `Err` mirrors build_item raising — raised only
+    /// once a match is found, exactly like the interpreter.
+    replacement: std::result::Result<Replacement, Box<Error>>,
+    /// First-consumed-char set (the pass-level prefilter).
+    pub(crate) first: FirstChars,
+}
+
+impl CompiledRule {
+    /// W3 rule-level applicability (`Sub#guard_applies`).
+    pub(crate) fn guard_applies(&self, language: Option<&str>) -> bool {
+        self.when.is_empty()
+            || language.is_some_and(|l| self.when.iter().any(|w| w == l))
+    }
+}
+
+// ----------------------------------------------------------------------
+// Compiler
+// ----------------------------------------------------------------------
+
+struct Compiler<'a> {
+    doc: &'a Document,
+    insts: Vec<Inst>,
+    runs: Vec<char>,
+    errors: Vec<Error>,
+    scratch: u32,
+    /// Lookaround sub-programs waiting to be appended after `Match`:
+    /// (instruction index to patch, item, behind, neg, max_len).
+    pending: Vec<(usize, &'a Item, bool, bool, u32)>,
+}
+
+/// Compile a sub rule: the constraint order is the interpreter's
+/// (before, not_before, from, not_after, after), with the after-side
+/// checks inside the continuation — i.e. right before `Match`, so a
+/// rejected end backtracks into the other `from` alternatives.
+pub(crate) fn compile_rule(rule: &Sub, doc: &Document) -> CompiledRule {
+    let mut c = Compiler {
+        doc,
+        insts: Vec::new(),
+        runs: Vec::new(),
+        errors: Vec::new(),
+        scratch: 0,
+        pending: Vec::new(),
+    };
+    if let Some(before) = &rule.before {
+        c.look(before, true, false);
+    }
+    if let Some(nb) = &rule.not_before {
+        c.look(nb, true, true);
+    }
+    c.item(&rule.from, 0);
+    if let Some(na) = &rule.not_after {
+        c.look(na, false, true);
+    }
+    if let Some(after) = &rule.after {
+        c.look(after, false, false);
+    }
+    c.insts.push(Inst::Match);
+    let mut i = 0;
+    while i < c.pending.len() {
+        let (slot, item, behind, neg, max_len) = c.pending[i];
+        let pc = c.insts.len() as u32;
+        c.insts[slot] = Inst::Look { pc, behind, neg, max_len };
+        c.item(item, 0);
+        c.insts.push(Inst::Match);
+        i += 1;
+    }
+
+    let first = first_chars(&c.insts, &c.runs);
+    CompiledRule {
+        errors: c.errors,
+        runs: c.runs,
+        slots: (rule.group_count + 1) as u32,
+        scratch: c.scratch,
+        max_length: rule.max_length(),
+        when: rule.when.clone(),
+        replacement: compile_replacement(&rule.to, doc).map_err(Box::new),
+        first,
+        insts: c.insts,
+    }
+}
+
+impl<'a> Compiler<'a> {
+    fn pc(&self) -> usize {
+        self.insts.len()
+    }
+
+    fn look(&mut self, item: &'a Item, behind: bool, neg: bool) {
+        let slot = self.pc();
+        let max_len = item_max_len(item, self.doc, 0).unwrap_or(u32::MAX as usize) as u32;
+        self.insts.push(Inst::Look { pc: 0, behind, neg, max_len });
+        self.pending.push((slot, item, behind, neg, max_len));
+    }
+
+    /// A sticky error for the instruction stream (deduplicated per rule).
+    fn err(&mut self, e: Error) -> u32 {
+        if let Some(i) = self.errors.iter().position(|x| same_error(x, &e)) {
+            return i as u32;
+        }
+        self.errors.push(e);
+        (self.errors.len() - 1) as u32
+    }
+
+    fn scratch_slot(&mut self) -> u32 {
+        let s = self.scratch;
+        self.scratch += 1;
+        s
+    }
+
+    /// `Matcher#match_item` as code: the same case analysis, the same
+    /// alternative order. Unresolvable aliases and function items in
+    /// match position compile to `Err` (the interpreter recorded the
+    /// error and failed the match when the item was REACHED).
+    fn item(&mut self, item: &Item, depth: usize) {
+        if depth > MAX_ALIAS_DEPTH {
+            let e = self.err(Error::MapLogic("alias expansion too deep".into()));
+            self.insts.push(Inst::Err(e));
+            return;
+        }
+        match item {
+            Item::None => {}
+            Item::Str(s) => {
+                let n = s.chars().count();
+                if n == 1 {
+                    self.insts.push(Inst::Char(s.chars().next().unwrap()));
+                } else if n >= 2 {
+                    let start = self.runs.len() as u32;
+                    self.runs.extend(s.chars());
+                    self.insts.push(Inst::Chars { start, len: n as u32 });
+                }
+            }
+            Item::Prim(prim) => self.insts.push(match prim {
+                Prim::Boundary
+                | Prim::NonWordBoundary
+                | Prim::LineStart
+                | Prim::LineEnd => Inst::Assert(*prim),
+                // The `none` primitive is zero-width in Ruby's table
+                // but the interpreter's char-class branch never matched
+                // it (matches_char → false) — a rule that never fires.
+                Prim::None_ => Inst::Fail,
+                other => Inst::Class(*other),
+            }),
+            Item::Func(_) => {
+                let e = self.err(Error::MapLogic("function item in match position".into()));
+                self.insts.push(Inst::Err(e))
+            }
+            Item::Alias { map, name } => match self.resolve(map.as_deref(), name) {
+                Ok(resolved) => self.item(&resolved, depth + 1),
+                Err(e) => {
+                    let e = self.err(e);
+                    self.insts.push(Inst::Err(e))
+                }
+            },
+            Item::CaptureGroup { id, inner } => {
+                self.insts.push(Inst::Open(*id));
+                self.item(inner, depth);
+                self.insts.push(Inst::Close(*id));
+            }
+            Item::CaptureRef(n) => self.insts.push(Inst::Ref(*n)),
+            Item::Maybe(inner) => {
+                // Greedy: the inner first, the empty branch second.
+                let split = self.pc();
+                self.insts.push(Inst::Split(0, 0));
+                self.item(inner, depth);
+                let after = self.pc() as u32;
+                self.insts[split] = Inst::Split(split as u32 + 1, after);
+            }
+            Item::Some(inner) => {
+                //   Mark(s)                 ; entry position
+                // L1: Mark(t)               ; iteration start
+                //    Split(L2, L4)          ; greedy: body first
+                // L2: <inner>
+                //    Moved(t)               ; a zero-width iteration fails
+                //    Jmp L1
+                // L4: Moved(s)               ; needs >= 1 iteration
+                let s = self.scratch_slot();
+                let t = self.scratch_slot();
+                self.insts.push(Inst::Mark(s));
+                let l1 = self.pc() as u32;
+                self.insts.push(Inst::Mark(t));
+                let split = self.pc();
+                self.insts.push(Inst::Split(0, 0));
+                self.item(inner, depth);
+                self.insts.push(Inst::Moved(t));
+                self.insts.push(Inst::Jmp(l1));
+                let l4 = self.pc() as u32;
+                self.insts.push(Inst::Moved(s));
+                self.insts[split] = Inst::Split(split as u32 + 1, l4);
+            }
+            Item::Range(lo, hi) => self.insts.push(Inst::Range(*lo, *hi)),
+            Item::Set(entries) => {
+                // Ordered choice: Split(e1, n1); e1: <e1>; Jmp end;
+                // n1: Split(e2, n2); ... nN: Fail; end:
+                let mut jumps = Vec::with_capacity(entries.len());
+                for entry in entries {
+                    let split = self.pc();
+                    self.insts.push(Inst::Split(0, 0));
+                    self.item(entry, depth);
+                    let jmp = self.pc();
+                    self.insts.push(Inst::Jmp(0));
+                    jumps.push((split, jmp));
+                }
+                let fail = self.pc() as u32;
+                self.insts.push(Inst::Fail);
+                let end = self.insts.len() as u32;
+                for (i, (split, jmp)) in jumps.iter().enumerate() {
+                    let next = match jumps.get(i + 1) {
+                        Some((next_split, _)) => *next_split as u32,
+                        None => fail,
+                    };
+                    self.insts[*split] = Inst::Split(*split as u32 + 1, next);
+                    self.insts[*jmp] = Inst::Jmp(end);
+                }
+            }
+            Item::Concat(parts) => {
+                for part in parts {
+                    self.item(part, depth);
+                }
+            }
+        }
+    }
+
+    /// `Matcher#resolve_alias`: stdlib primitives first for bare names
+    /// (kept as Prims), then qualified dep maps, then the local
+    /// (import-merged) alias table.
+    fn resolve(&self, map: Option<&str>, name: &str) -> Result<Item> {
+        if map.is_none() {
+            if let Some(prim) = Prim::from_name(name) {
+                return Ok(Item::Prim(prim));
+            }
+        }
+        match map {
+            Some(alias) => {
+                let doc = self
+                    .doc
+                    .dep_aliases
+                    .get(alias)
+                    .ok_or_else(|| Error::MapLogic(format!("dep alias {alias:?} not found")))?;
+                doc.lookup_alias(name).ok_or_else(|| {
+                    Error::MapLogic(format!("alias {name:?} of dep {alias:?} not found"))
+                })
+            }
+            None => self
+                .doc
+                .lookup_alias(name)
+                .ok_or_else(|| Error::MapLogic(format!("alias {name:?} not found in {}", self.doc.name))),
+        }
+    }
+}
+
+/// Upper bound on an item's match length — the lookbehind start bound.
+/// `None` = unbounded (`some`, a backreference): the interpreter's full
+/// scan over every start.
+fn item_max_len(item: &Item, doc: &Document, depth: usize) -> Option<usize> {
+    if depth > MAX_ALIAS_DEPTH {
+        return None;
+    }
+    Some(match item {
+        Item::Str(s) => s.chars().count(),
+        Item::None | Item::Func(_) => 0,
+        Item::Prim(prim) => {
+            if matches!(
+                prim,
+                Prim::Boundary
+                    | Prim::NonWordBoundary
+                    | Prim::LineStart
+                    | Prim::LineEnd
+                    | Prim::None_
+            ) {
+                0
+            } else {
+                1
+            }
+        }
+        Item::Alias { map, name } => {
+            let resolved = match resolve_ref(doc, map.as_deref(), name) {
+                Ok(Some(r)) => r,
+                _ => return None,
+            };
+            item_max_len(resolved, doc, depth + 1)?
+        }
+        Item::CaptureGroup { inner, .. } | Item::Maybe(inner) => item_max_len(inner, doc, depth)?,
+        Item::Some(_) | Item::CaptureRef(_) => return None,
+        Item::Range(_, _) => 1,
+        Item::Set(entries) => {
+            let mut m = 0;
+            for e in entries {
+                m = m.max(item_max_len(e, doc, depth)?);
+            }
+            m
+        }
+        Item::Concat(parts) => {
+            let mut sum = 0;
+            for p in parts {
+                sum += item_max_len(p, doc, depth)?;
+            }
+            sum
+        }
+    })
+}
+
+/// Borrowing alias lookup (the `lookup_alias` precedence without the
+/// clone): own aliases, then the first import declaring the name.
+fn resolve_ref<'d>(doc: &'d Document, map: Option<&str>, name: &str) -> Result<Option<&'d Item>> {
+    match map {
+        Some(alias) => {
+            let dep = doc
+                .dep_aliases
+                .get(alias)
+                .ok_or_else(|| Error::MapLogic(format!("dep alias {alias:?} not found")))?;
+            Ok(dep.lookup_alias_ref(name))
+        }
+        None => Ok(doc.lookup_alias_ref(name)),
+    }
+}
+
+/// `Matcher#build_replacement` + `decode_replacement`, resolved once.
+/// `build_item`'s raises are kept as `Err` and surface only when the
+/// rule matches (the interpreter built the replacement after a match).
+fn same_error(a: &Error, b: &Error) -> bool {
+    format!("{a:?}") == format!("{b:?}")
+}
+
+fn compile_replacement(to: &SubTo, doc: &Document) -> Result<Replacement> {
+    Ok(match to {
+        SubTo::Upcase => Replacement::Upcase,
+        SubTo::Downcase => Replacement::Downcase,
+        SubTo::Reverse => Replacement::Reverse,
+        SubTo::Strip => Replacement::Strip,
+        SubTo::Swapcase => Replacement::Swapcase,
+        SubTo::Item(item) => {
+            let collapsed = item.first_string();
+            let built = build_replacement(&collapsed, doc, 0)?;
+            Replacement::Segs(decode_segments(&built))
+        }
+    })
+}
+
+/// build_item(to, :str) — the replacement-string build with the Ruby
+/// quirks (Maybe/Some/CaptureGroup literal suffixes, `\N` kept verbatim
+/// for the gsub decode).
+fn build_replacement(item: &Item, doc: &Document, depth: usize) -> Result<String> {
+    if depth > MAX_ALIAS_DEPTH {
+        return Err(Error::MapLogic("alias expansion too deep".into()));
+    }
+    match item {
+        Item::Str(s) => Ok(s.clone()),
+        Item::None => Ok(String::new()),
+        Item::Concat(parts) => {
+            let mut out = String::new();
+            for p in parts {
+                out.push_str(&build_replacement(p, doc, depth)?);
+            }
+            Ok(out)
+        }
+        Item::CaptureRef(n) => Ok(format!("\\{n}")),
+        Item::Maybe(inner) => Ok(format!("{}?", build_replacement(inner, doc, depth)?)),
+        Item::Some(inner) => Ok(format!("{}+", build_replacement(inner, doc, depth)?)),
+        Item::CaptureGroup { inner, .. } => {
+            Ok(format!("({})", build_replacement(inner, doc, depth)?))
+        }
+        Item::Prim(prim) => match prim {
+            Prim::None_ => Ok(String::new()),
+            Prim::Space => Ok(" ".to_string()),
+            other => Err(Error::MapLogic(format!(
+                "can't use {} in a string context",
+                other.name()
+            ))),
+        },
+        Item::Alias { map, name } => {
+            if map.is_none() {
+                if let Some(prim) = Prim::from_name(name) {
+                    return build_replacement(&Item::Prim(prim), doc, depth);
+                }
+            }
+            match resolve_ref(doc, map.as_deref(), name)? {
+                Some(resolved) => build_replacement(resolved, doc, depth + 1),
+                None => Err(Error::MapLogic(format!("alias {name:?} not found"))),
+            }
+        }
+        Item::Set(_) | Item::Range(_, _) => {
+            Err(Error::MapLogic("can't use Any in a string context".into()))
+        }
+        Item::Func(_) => Err(Error::MapLogic(
+            "function item in replacement position".into(),
+        )),
+    }
+}
+
+/// `decode_replacement`'s escape reading, frozen into segments: \1..\9
+/// group refs, \0 and \& the whole match, \\ a literal backslash,
+/// unknown escapes drop the backslash.
+fn decode_segments(built: &str) -> Vec<RepSeg> {
+    let mut segs: Vec<RepSeg> = Vec::new();
+    let mut lit = String::new();
+    let mut chars = built.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            lit.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some(next) => match next {
+                '0' => {
+                    flush_lit(&mut segs, &mut lit);
+                    segs.push(RepSeg::Whole);
+                }
+                '1'..='9' => {
+                    flush_lit(&mut segs, &mut lit);
+                    segs.push(RepSeg::Group(next.to_digit(10).unwrap() as usize));
+                }
+                '\\' => lit.push('\\'),
+                '&' => {
+                    flush_lit(&mut segs, &mut lit);
+                    segs.push(RepSeg::Whole);
+                }
+                _ => lit.push(next),
+            },
+            None => lit.push(c),
+        }
+    }
+    flush_lit(&mut segs, &mut lit);
+    segs
+}
+
+fn flush_lit(segs: &mut Vec<RepSeg>, lit: &mut String) {
+    if !lit.is_empty() {
+        segs.push(RepSeg::Lit(std::mem::take(lit)));
+    }
+}
+
+/// First-consumed-char analysis over the compiled program: a forward
+/// walk from the entry through zero-width instructions and both arms of
+/// every `Split`, stopping at the first consumer. A `Match`, `Ref` or
+/// `Err` reached first makes the rule unprefilterable.
+fn first_chars(insts: &[Inst], runs: &[char]) -> FirstChars {
+    let mut ranges: Vec<(char, char)> = Vec::new();
+    let mut any = false;
+    let mut visited = vec![false; insts.len()];
+    let mut work = vec![0u32];
+    while let Some(pc) = work.pop() {
+        let Some(inst) = insts.get(pc as usize) else { continue };
+        if visited[pc as usize] {
+            continue;
+        }
+        visited[pc as usize] = true;
+        let next = pc + 1;
+        match inst {
+            Inst::Char(c) => ranges.push((*c, *c)),
+            Inst::Chars { start, .. } => ranges.push((runs[*start as usize], runs[*start as usize])),
+            Inst::Range(lo, hi) => ranges.push((*lo, *hi)),
+            Inst::Class(p) => ranges.extend(prim_ranges(*p)),
+            Inst::Assert(_)
+            | Inst::Open(_)
+            | Inst::Close(_)
+            | Inst::Mark(_)
+            | Inst::Moved(_)
+            | Inst::Look { .. } => work.push(next),
+            Inst::Split(a, b) => {
+                work.push(*a);
+                work.push(*b);
+            }
+            Inst::Jmp(a) => work.push(*a),
+            Inst::Fail => {}
+            Inst::Ref(_) | Inst::Err(_) | Inst::Match => any = true,
+        }
+        if any {
+            return FirstChars::Any;
+        }
+    }
+    FirstChars::Ranges(normalize_ranges(ranges).into_boxed_slice())
+}
+
+fn ch(u: u32) -> char {
+    char::from_u32(u).unwrap_or(char::MAX)
+}
+
+/// Sort and merge overlapping / adjacent inclusive ranges.
+fn normalize_ranges(mut rs: Vec<(char, char)>) -> Vec<(char, char)> {
+    rs.sort();
+    let mut out: Vec<(char, char)> = Vec::with_capacity(rs.len());
+    for (lo, hi) in rs {
+        match out.last_mut() {
+            Some((_, phi)) if lo as u32 <= *phi as u32 + 1 => {
+                if hi > *phi {
+                    *phi = hi;
+                }
+            }
+            _ => out.push((lo, hi)),
+        }
+    }
+    out
+}
+
+/// Complement over the char space (the Not* primitives).
+fn complement(rs: Vec<(char, char)>) -> Vec<(char, char)> {
+    let rs = normalize_ranges(rs);
+    let mut out = Vec::new();
+    let mut next = 0u32;
+    for (lo, hi) in rs {
+        if (lo as u32) > next {
+            out.push((ch(next), ch(lo as u32 - 1)));
+        }
+        next = (hi as u32).saturating_add(1);
+    }
+    if next <= char::MAX as u32 {
+        out.push((ch(next), char::MAX));
+    }
+    out
+}
+
+fn prim_ranges(prim: Prim) -> Vec<(char, char)> {
+    match prim {
+        Prim::Space => vec![(' ', ' ')],
+        Prim::AnyCharacter => complement(vec![('\n', '\n')]),
+        Prim::Word => vec![('0', '9'), ('A', 'Z'), ('_', '_'), ('a', 'z')],
+        Prim::NotWord => complement(vec![('0', '9'), ('A', 'Z'), ('_', '_'), ('a', 'z')]),
+        Prim::Alpha => vec![('A', 'Z'), ('a', 'z')],
+        Prim::NotAlpha => complement(vec![('A', 'Z'), ('a', 'z')]),
+        Prim::Digit => vec![('0', '9')],
+        Prim::NotDigit => complement(vec![('0', '9')]),
+        // Zero-width / never-matching primitives are never a Class.
+        _ => vec![],
+    }
+}
+
+// ----------------------------------------------------------------------
+// The VM
+// ----------------------------------------------------------------------
+
+/// A backtracking frame. `Choice` is a pending alternative (resume
+/// pc/position); `Guard` is a capture-group restore point — popping it
+/// undoes the slot writes since the group opened and keeps unwinding.
+#[derive(Clone, Copy)]
+enum Frame {
+    Choice(u32, usize),
+    Guard(usize),
+}
+
+/// Reusable match state: the capture slots, the `some` scratch slots,
+/// the choice stack and the undo log. Every buffer is cleared (capacity
+/// kept) per attempt — the match path never allocates.
+pub(crate) struct Vm {
+    groups: Vec<Option<(usize, usize)>>,
+    scratch: Vec<usize>,
+    frames: Vec<Frame>,
+    undo: Vec<(usize, Option<(usize, usize)>)>,
+}
+
+impl Vm {
+    pub(crate) fn new() -> Vm {
+        Vm {
+            groups: Vec::new(),
+            scratch: Vec::new(),
+            frames: Vec::new(),
+            undo: Vec::new(),
+        }
+    }
+
+    /// `Matcher#match_rule`: match `rule` at `pos`; `Some(end)` on a
+    /// hit (the capture slots hold the match's groups for `emit`).
+    pub(crate) fn run_rule(
+        &mut self,
+        chars: &[char],
+        rule: &CompiledRule,
+        pos: usize,
+    ) -> Result<Option<usize>> {
+        self.groups.clear();
+        self.groups.resize(rule.slots as usize, None);
+        if self.scratch.len() < rule.scratch as usize {
+            self.scratch.resize(rule.scratch as usize, 0);
+        }
+        self.frames.clear();
+        self.undo.clear();
+        self.run(chars, rule, 0, pos, None)
+    }
+
+    /// Emit the rule's replacement for the match `[pos, end)` into
+    /// `out` (build_item's raise surfaces here, after the match).
+    pub(crate) fn emit(
+        &self,
+        chars: &[char],
+        rule: &CompiledRule,
+        pos: usize,
+        end: usize,
+        out: &mut Vec<char>,
+    ) -> Result<()> {
+        let rep = rule.replacement.as_ref().map_err(|e| (**e).clone())?;
+        match rep {
+            Replacement::Upcase => out.extend(chars[pos..end].iter().collect::<String>().to_uppercase().chars()),
+            Replacement::Downcase => out.extend(chars[pos..end].iter().collect::<String>().to_lowercase().chars()),
+            Replacement::Reverse => out.extend(chars[pos..end].iter().rev()),
+            Replacement::Strip => {
+                let s: String = chars[pos..end].iter().collect();
+                out.extend(s.trim_matches(|c| ruby_strip_set(c)).chars());
+            }
+            Replacement::Swapcase => {
+                let s: String = chars[pos..end].iter().collect();
+                out.extend(swapcase(s).chars());
+            }
+            Replacement::Segs(segs) => {
+                for seg in segs {
+                    match seg {
+                        RepSeg::Lit(s) => out.extend(s.chars()),
+                        RepSeg::Group(n) => {
+                            if let Some(Some((gs, ge))) = self.groups.get(*n) {
+                                out.extend(&chars[*gs..*ge]);
+                            }
+                        }
+                        RepSeg::Whole => out.extend(&chars[pos..end]),
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Run `insts` from `pc` at `pos` until `Match` (checking the
+    /// right anchor for lookbehinds) or exhaustion. On success the
+    /// frames pushed by this run are discarded (the path is committed)
+    /// and the undo log is kept — captures made on the accepted path
+    /// persist. On failure the undo log is rewound to the entry mark.
+    fn run(
+        &mut self,
+        chars: &[char],
+        rule: &CompiledRule,
+        mut pc: u32,
+        mut pos: usize,
+        anchor: Option<usize>,
+    ) -> Result<Option<usize>> {
+        let insts = &rule.insts[..];
+        let frames_base = self.frames.len();
+        let undo_base = self.undo.len();
+        let len = chars.len();
+        loop {
+            let ok = match &insts[pc as usize] {
+                Inst::Char(c) => {
+                    if pos < len && chars[pos] == *c {
+                        pos += 1;
+                        true
+                    } else {
+                        false
+                    }
+                }
+                Inst::Chars { start, len: n } => {
+                    let run = &rule.runs[*start as usize..*start as usize + *n as usize];
+                    if pos + *n as usize <= len && chars[pos..pos + *n as usize] == run[..] {
+                        pos += *n as usize;
+                        true
+                    } else {
+                        false
+                    }
+                }
+                Inst::Class(p) => {
+                    if pos < len && p.matches_char(chars[pos]) == Some(true) {
+                        pos += 1;
+                        true
+                    } else {
+                        false
+                    }
+                }
+                Inst::Range(lo, hi) => {
+                    if pos < len && *lo <= chars[pos] && chars[pos] <= *hi {
+                        pos += 1;
+                        true
+                    } else {
+                        false
+                    }
+                }
+                Inst::Assert(p) => p.matches_zero_width(chars, pos) == Some(true),
+                Inst::Split(a, b) => {
+                    self.frames.push(Frame::Choice(*b, pos));
+                    pc = *a;
+                    continue;
+                }
+                Inst::Jmp(a) => {
+                    pc = *a;
+                    continue;
+                }
+                Inst::Open(id) => {
+                    self.frames.push(Frame::Guard(self.undo.len()));
+                    self.undo.push((*id, self.groups[*id]));
+                    self.groups[*id] = Some((pos, pos));
+                    true
+                }
+                Inst::Close(id) => {
+                    self.undo.push((*id, self.groups[*id]));
+                    if let Some((s, _)) = self.groups[*id] {
+                        self.groups[*id] = Some((s, pos));
+                    }
+                    true
+                }
+                // Ruby \N with an unparticipated group fails to match —
+                // including a ref beyond the rule's group count (a
+                // reversed rule keeps its refs' numbers).
+                Inst::Ref(n) => match self.groups.get(*n).copied().flatten() {
+                    Some((s, e)) => {
+                        let l = e - s;
+                        if pos + l <= len && chars[pos..pos + l] == chars[s..e] {
+                            pos += l;
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    None => false,
+                },
+                Inst::Look { pc: sub, behind, neg, max_len } => {
+                    let hit = if *behind {
+                        // Some k <= pos where the item ends exactly at
+                        // pos; starts tried nearest-first as before.
+                        let lo = if *max_len == u32::MAX {
+                            0
+                        } else {
+                            pos.saturating_sub(*max_len as usize)
+                        };
+                        let mut hit = false;
+                        for start in (lo..=pos).rev() {
+                            if self.run(chars, rule, *sub, start, Some(pos))?.is_some() {
+                                hit = true;
+                                break;
+                            }
+                        }
+                        hit
+                    } else {
+                        self.run(chars, rule, *sub, pos, None)?.is_some()
+                    };
+                    hit != *neg
+                }
+                Inst::Mark(s) => {
+                    self.scratch[*s as usize] = pos;
+                    true
+                }
+                Inst::Moved(s) => pos != self.scratch[*s as usize],
+                Inst::Fail => false,
+                Inst::Err(i) => return Err(rule.errors[*i as usize].clone()),
+                Inst::Match => match anchor {
+                    Some(a) if a != pos => false,
+                    _ => {
+                        self.frames.truncate(frames_base);
+                        return Ok(Some(pos));
+                    }
+                },
+            };
+            if ok {
+                pc += 1;
+                continue;
+            }
+            // Backtrack: a Guard restores its group and keeps
+            // unwinding; a Choice resumes its alternative.
+            let mut resumed = false;
+            while self.frames.len() > frames_base {
+                match self.frames.pop() {
+                    Some(Frame::Guard(n)) => self.undo_to(n),
+                    Some(Frame::Choice(p, q)) => {
+                        pc = p;
+                        pos = q;
+                        resumed = true;
+                        break;
+                    }
+                    None => break,
+                }
+            }
+            if !resumed {
+                self.undo_to(undo_base);
+                return Ok(None);
+            }
+        }
+    }
+
+    fn undo_to(&mut self, n: usize) {
+        while self.undo.len() > n {
+            let (slot, old) = self.undo.pop().unwrap();
+            self.groups[slot] = old;
+        }
+    }
+}
+
+// ----------------------------------------------------------------------
+// Parallel groups: the trie path and the megaregexp order
+// ----------------------------------------------------------------------
+
+/// A compiled parallel group for one language selection (`apply_parallel`).
+pub(crate) struct ParallelPlan {
+    /// The `parallel_replace_tree` path when every rule is
+    /// constraint-free and builds to plain strings.
+    pub(crate) tree: Option<Trie>,
+    /// The megaregexp path: `deterministic_sort_by_max_length` order
+    /// over the applicable rules.
+    order: Vec<Rc<CompiledRule>>,
+    /// Ranks (indices into `order`) with an unknown first char —
+    /// tried at every position.
+    any: Vec<u32>,
+    /// (first char, rank) pairs sorted by char then rank: a rule's
+    /// bucket for a char is the contiguous run under that char.
+    by_char: Vec<(char, u32)>,
+}
+
+impl ParallelPlan {
+    /// The rules to try at a position, in `order` — merged by rank
+    /// from the char's bucket and the unprefilterable set.
+    pub(crate) fn candidates(&self, c: Option<char>) -> Candidates<'_> {
+        let bucket = match c {
+            Some(c) => {
+                let start = self.by_char.partition_point(|(k, _)| *k < c);
+                let end = self.by_char.partition_point(|(k, _)| *k <= c);
+                &self.by_char[start..end]
+            }
+            None => &[],
+        };
+        Candidates { plan: self, any: &self.any, bucket, i: 0, j: 0 }
+    }
+}
+
+pub(crate) struct Candidates<'a> {
+    plan: &'a ParallelPlan,
+    any: &'a [u32],
+    bucket: &'a [(char, u32)],
+    i: usize,
+    j: usize,
+}
+
+impl<'a> Iterator for Candidates<'a> {
+    type Item = &'a CompiledRule;
+
+    fn next(&mut self) -> Option<&'a CompiledRule> {
+        let rank = loop {
+            match (self.any.get(self.i), self.bucket.get(self.j)) {
+                (None, None) => return None,
+                (Some(_), None) => {
+                    let r = self.any[self.i];
+                    self.i += 1;
+                    break r;
+                }
+                (None, Some(_)) => {
+                    let r = self.bucket[self.j].1;
+                    self.j += 1;
+                    break r;
+                }
+                (Some(a), Some(b)) => {
+                    if *a <= b.1 {
+                        let r = *a;
+                        self.i += 1;
+                        break r;
+                    }
+                    let r = b.1;
+                    self.j += 1;
+                    break r;
+                }
+            }
+        };
+        Some(&self.plan.order[rank as usize])
+    }
+}
+
+/// `build_tree` + the deterministic sort, once per (group, language).
+pub(crate) fn build_plan(doc: &Document, rules: &[Sub], language: Option<&str>) -> Result<ParallelPlan> {
+    // Ruby: `next if i.reverse_run == true` — skipped rules join
+    // neither array.
+    let mut live: Vec<(&Sub, Rc<CompiledRule>)> = Vec::with_capacity(rules.len());
+    for rule in rules {
+        if rule.reverse_run == Some(true) {
+            continue;
+        }
+        live.push((rule, doc.compiled_rule(rule)?));
+    }
+    // W3 §5.2: guard-applicable beats unguarded on the same from. The
+    // from-keys (a structural rendering) are only materialized when a
+    // guarded rule is actually applicable.
+    let mut applicable: Vec<(&Sub, Rc<CompiledRule>)> = live
+        .into_iter()
+        .filter(|(_, c)| c.guard_applies(language))
+        .collect();
+    if applicable.iter().any(|(_, c)| !c.when.is_empty()) {
+        let guarded_froms: BTreeSet<String> = applicable
+            .iter()
+            .filter(|(_, c)| !c.when.is_empty())
+            .map(|(s, _)| s.from_key())
+            .collect();
+        applicable.retain(|(s, c)| !c.when.is_empty() || !guarded_froms.contains(&s.from_key()));
+    }
+
+    let subs: Vec<&Sub> = applicable.iter().map(|(s, _)| *s).collect();
+    if let Some(tree) = build_tree(&subs, doc)? {
+        return Ok(ParallelPlan { tree: Some(tree), order: Vec::new(), any: Vec::new(), by_char: Vec::new() });
+    }
+
+    // deterministic_sort_by_max_length: -max_length * 100000 + idx.
+    let mut idx: Vec<usize> = (0..applicable.len()).collect();
+    idx.sort_by_key(|&i| (std::cmp::Reverse(applicable[i].1.max_length), i));
+    let order: Vec<Rc<CompiledRule>> = idx.iter().map(|&i| applicable[i].1.clone()).collect();
+    let mut any = Vec::new();
+    let mut by_char: Vec<(char, u32)> = Vec::new();
+    for (rank, c) in order.iter().enumerate() {
+        match &c.first {
+            FirstChars::Any => any.push(rank as u32),
+            FirstChars::Ranges(rs) => {
+                // One bucket entry per char in the (small) range set. A
+                // rule whose first set is huge (a bare `any_character`,
+                // a Not* class) is rare and simply joins `any`.
+                let span: u64 = rs
+                    .iter()
+                    .map(|(lo, hi)| (*hi as u64) - (*lo as u64) + 1)
+                    .sum();
+                if span > 512 {
+                    any.push(rank as u32);
+                    continue;
+                }
+                for (lo, hi) in rs.iter() {
+                    for u in *lo as u32..=*hi as u32 {
+                        by_char.push((ch(u), rank as u32));
+                    }
+                }
+            }
+        }
+    }
+    by_char.sort();
+    Ok(ParallelPlan { tree: None, order, any, by_char })
+}
+
+/// `parallel_replace_tree` scan: greedy longest match at each position
+/// (no end-of-string attempt — the trie cannot match empty).
+pub(crate) fn tree_scan(trie: &Trie, chars: &[char], out: &mut Vec<char>) {
+    let len = chars.len();
+    let nodes = &trie.nodes;
+    let mut i = 0usize;
+    while i < len {
+        let mut node = 0usize;
+        let mut matched: Option<(usize, &Rc<str>)> = None;
+        let mut j = 0usize;
+        while i + j < len {
+            let c = chars[i + j];
+            let children = &nodes[node].children[..];
+            match children.binary_search_by_key(&c, |(k, _)| *k) {
+                Ok(idx) => {
+                    node = children[idx].1 as usize;
+                    if let Some(repl) = &nodes[node].replacement {
+                        matched = Some((j + 1, repl));
+                    }
+                    j += 1;
+                }
+                Err(_) => break,
+            }
+        }
+        match matched {
+            Some((mlen, repl)) => {
+                out.extend(repl.chars());
+                i += mlen;
+            }
+            None => {
+                out.push(chars[i]);
+                i += 1;
+            }
+        }
+    }
+}
+
+/// A char-trie node: sorted (char, child) edges, right-sized.
+struct TrieNode {
+    children: Box<[(char, u32)]>,
+    replacement: Option<Rc<str>>,
+}
+
+pub(crate) struct Trie {
+    nodes: Vec<TrieNode>,
+}
+
+/// `Stdlib.parallel_replace_compile_tree` parity: build the trie when
+/// the group is tree-eligible (no constraints; every from builds via
+/// build_item(:par) without raising; every to builds via
+/// build_item(:parstr)). Duplicate from-strings: later rules overwrite
+/// earlier terminals (hash assignment semantics).
+fn build_tree(rules: &[&Sub], doc: &Document) -> Result<Option<Trie>> {
+    let mut map: BTreeMap<String, String> = BTreeMap::new();
+    for rule in rules {
+        if rule.before.is_some()
+            || rule.not_before.is_some()
+            || rule.after.is_some()
+            || rule.not_after.is_some()
+        {
+            return Ok(None);
+        }
+        let to = match &rule.to {
+            SubTo::Item(item) => match build_par_str(item, doc) {
+                Ok(s) => s,
+                Err(_) => return Ok(None),
+            },
+            // to upcase/downcase (and the WO19 G6 trio) inside a
+            // parallel group has no build_item case (nil replacement) —
+            // the tree hash gets nil, matching `Array(nil)` → no keys.
+            SubTo::Upcase | SubTo::Downcase => String::new(),
+            SubTo::Reverse | SubTo::Strip | SubTo::Swapcase => String::new(),
+        };
+        match build_par_from(&rule.from, doc) {
+            Ok(keys) => {
+                for key in keys {
+                    map.insert(key, to.clone());
+                }
+            }
+            Err(_) => return Ok(None),
+        }
+    }
+    // The build tree uses growable edge lists; they are right-sized
+    // below so the retained trie carries no slack.
+    struct Grow {
+        children: Vec<(char, u32)>,
+        replacement: Option<Rc<str>>,
+    }
+    let mut grow: Vec<Grow> = vec![Grow { children: Vec::new(), replacement: None }];
+    // Terminals share one handle per distinct replacement string.
+    let mut handles: HashMap<&str, Rc<str>> = HashMap::new();
+    for (from, to) in &map {
+        let chars: Vec<char> = from.chars().collect();
+        // The Ruby trie cannot represent an empty key (the scan only
+        // follows char edges), so it is unreachable there.
+        if chars.is_empty() {
+            continue;
+        }
+        let mut node = 0usize;
+        for c in chars {
+            // Keys arrive in sorted order, so a node's children are
+            // created in increasing char order; a binary insert keeps
+            // the invariant whatever the order.
+            match grow[node].children.binary_search_by_key(&c, |(k, _)| *k) {
+                Ok(idx) => node = grow[node].children[idx].1 as usize,
+                Err(at) => {
+                    let next = grow.len() as u32;
+                    grow.push(Grow { children: Vec::new(), replacement: None });
+                    grow[node].children.insert(at, (c, next));
+                    node = next as usize;
+                }
+            }
+        }
+        let repl = handles
+            .entry(to.as_str())
+            .or_insert_with(|| Rc::from(to.as_str()))
+            .clone();
+        grow[node].replacement = Some(repl);
+    }
+    let nodes: Vec<TrieNode> = grow
+        .into_iter()
+        .map(|g| TrieNode { children: g.children.into_boxed_slice(), replacement: g.replacement })
+        .collect();
+    Ok(Some(Trie { nodes }))
+}
+
+/// build_item(item, :par): the key strings this `from` contributes to
+/// the parallel tree. `Ok(vec![])` mirrors Ruby's silent nil (function
+/// items); `Err` forces the megaregexp path.
+fn build_par_from(item: &Item, doc: &Document) -> Result<Vec<String>> {
+    build_par_from_depth(item, doc, 0)
+}
+
+fn build_par_from_depth(item: &Item, doc: &Document, depth: usize) -> Result<Vec<String>> {
+    if depth > 64 {
+        return Err(Error::MapLogic("alias expansion too deep".into()));
+    }
+    match item {
+        Item::Str(s) => Ok(vec![s.clone()]),
+        Item::None => Ok(vec![String::new()]),
+        Item::Prim(prim) => match prim {
+            Prim::None_ => Ok(vec![String::new()]),
+            Prim::Space => Ok(vec![" ".to_string()]),
+            other => Err(Error::MapLogic(format!(
+                "can't use {} in a par context",
+                other.name()
+            ))),
+        },
+        // Any(String/Range) -> one key per char; Any(Array) ->
+        // one key per entry. Nested Any entries produce nested
+        // arrays in Ruby (NoMethodError on `.chars`) -> fallback.
+        Item::Range(lo, hi) => {
+            let mut keys = Vec::new();
+            let mut c = *lo;
+            loop {
+                keys.push(c.to_string());
+                if c == *hi {
+                    break;
+                }
+                match char::from_u32(c as u32 + 1) {
+                    Some(n) => c = n,
+                    None => break,
+                }
+            }
+            Ok(keys)
+        }
+        Item::Set(entries) => {
+            let mut keys = Vec::new();
+            for entry in entries {
+                match entry {
+                    Item::Str(s) => keys.push(s.clone()),
+                    // Nested Any / Range / Alias entries become
+                    // arrays in the Ruby build -> raise -> fallback.
+                    _ => {
+                        return Err(Error::MapLogic(
+                            "can't parallelize nested any() entries".into(),
+                        ))
+                    }
+                }
+            }
+            Ok(keys)
+        }
+        // Group in :par is the cartesian product of its children.
+        Item::Concat(parts) => {
+            let mut acc: Vec<String> = vec![String::new()];
+            for part in parts {
+                let next = build_par_from_depth(part, doc, depth)?;
+                let mut joined = Vec::with_capacity(acc.len() * next.len());
+                for a in &acc {
+                    for b in &next {
+                        joined.push(format!("{a}{b}"));
+                    }
+                }
+                acc = joined;
+            }
+            Ok(acc)
+        }
+        Item::Alias { map, name } => {
+            if map.is_none() {
+                if let Some(prim) = Prim::from_name(name) {
+                    return build_par_from_depth(&Item::Prim(prim), doc, depth);
+                }
+            }
+            match resolve_ref(doc, map.as_deref(), name)? {
+                Some(resolved) => build_par_from_depth(resolved, doc, depth + 1),
+                None => Ok(vec![]),
+            }
+        }
+        // Maybe/Some/CaptureGroup/CaptureRef raise in :par.
+        Item::Maybe(_) | Item::Some(_) => Err(Error::MapLogic(
+            "can't use a MaybeSome in a par context".into(),
+        )),
+        Item::CaptureGroup { .. } => Err(Error::MapLogic(
+            "can't use a CaptureGroup in a par context".into(),
+        )),
+        Item::CaptureRef(_) => Err(Error::MapLogic(
+            "Can't use CaptureRef in parallel mode".into(),
+        )),
+        // WO19 G6: a fn literal in FROM position raised in Ruby
+        // (build_item's missing Function case).
+        Item::Func(_) => Err(Error::MapLogic(
+            "function item in from position".into(),
+        )),
+    }
+}
+
+/// build_item(item, :parstr): nth_string collapse, then the :par
+/// string build. `to` in a parallel group must yield ONE string.
+fn build_par_str(item: &Item, doc: &Document) -> Result<String> {
+    let collapsed = item.first_string();
+    build_par_str_inner(&collapsed, doc, 0)
+}
+
+fn build_par_str_inner(item: &Item, doc: &Document, depth: usize) -> Result<String> {
+    if depth > 64 {
+        return Err(Error::MapLogic("alias expansion too deep".into()));
+    }
+    match item {
+        Item::Str(s) => Ok(s.clone()),
+        Item::None => Ok(String::new()),
+        Item::Prim(prim) => match prim {
+            Prim::None_ => Ok(String::new()),
+            Prim::Space => Ok(" ".to_string()),
+            other => Err(Error::MapLogic(format!(
+                "can't use {} in a par context",
+                other.name()
+            ))),
+        },
+        Item::Concat(parts) => {
+            let mut out = String::new();
+            for p in parts {
+                out.push_str(&build_par_str_inner(p, doc, depth)?);
+            }
+            Ok(out)
+        }
+        Item::Alias { map, name } => {
+            if map.is_none() {
+                if let Some(prim) = Prim::from_name(name) {
+                    return build_par_str_inner(&Item::Prim(prim), doc, depth);
+                }
+            }
+            match resolve_ref(doc, map.as_deref(), name)? {
+                Some(resolved) => build_par_str_inner(resolved, doc, depth + 1),
+                None => Err(Error::MapLogic(format!("alias {name:?} not found"))),
+            }
+        }
+        // A residual Any after the nth_string collapse yields an
+        // array in Ruby (not a replacement string) -> broken map.
+        Item::Set(_) | Item::Range(_, _) => Err(Error::MapLogic(
+            "parallel replacement is not a single string".into(),
+        )),
+        Item::Maybe(_) | Item::Some(_) => Err(Error::MapLogic(
+            "can't use a MaybeSome in a par context".into(),
+        )),
+        Item::CaptureGroup { .. } => Err(Error::MapLogic(
+            "can't use a CaptureGroup in a par context".into(),
+        )),
+        Item::CaptureRef(_) => Err(Error::MapLogic(
+            "Can't use CaptureRef in parallel mode".into(),
+        )),
+        Item::Func(_) => Err(Error::MapLogic(
+            "function item in a par context".into(),
+        )),
+    }
+}
+
+// ----------------------------------------------------------------------
+// Per-document compile cache
+// ----------------------------------------------------------------------
+
+/// The lazily populated compile cache held by a `Document`.
+#[derive(Default)]
+pub(crate) struct Compiled {
+    /// `&Sub` address -> compiled rule.
+    rules: BTreeMap<usize, Rc<CompiledRule>>,
+    /// (`&[Sub]` address, language selection) -> parallel plan.
+    plans: BTreeMap<(usize, Option<String>), Rc<ParallelPlan>>,
+}
+
+impl Document {
+    /// The rule's compiled program, compiled on first use. The
+    /// executing document is the alias-resolution context (the
+    /// interpreter's `Matcher.doc`), so an imported stage compiles
+    /// against the importing map.
+    pub(crate) fn compiled_rule(&self, rule: &Sub) -> Result<Rc<CompiledRule>> {
+        let key = rule as *const Sub as usize;
+        if let Some(c) = self.compiled.borrow().rules.get(&key) {
+            return Ok(c.clone());
+        }
+        let compiled = Rc::new(compile_rule(rule, self));
+        self.compiled
+            .borrow_mut()
+            .rules
+            .insert(key, compiled.clone());
+        Ok(compiled)
+    }
+
+    /// The parallel group's plan for one language selection (the
+    /// applicable set depends on it), built on first use.
+    pub(crate) fn parallel_plan(
+        &self,
+        rules: &[Sub],
+        language: Option<&str>,
+    ) -> Result<Rc<ParallelPlan>> {
+        let key = (rules.as_ptr() as usize, language.map(str::to_string));
+        if let Some(p) = self.compiled.borrow().plans.get(&key) {
+            return Ok(p.clone());
+        }
+        let plan = Rc::new(build_plan(self, rules, language)?);
+        self.compiled
+            .borrow_mut()
+            .plans
+            .insert(key, plan.clone());
+        Ok(plan)
+    }
+}
+
+// ----------------------------------------------------------------------
+// Unit tests: the VM against the interpreter's semantic contract
+// ----------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Build a one-rule document from an item pair and return the
+    /// compiled rule + a fresh VM over `input`.
+    fn compiled(from: Item, to: Item) -> (Document, CompiledRule) {
+        let doc = Document {
+            name: "t".into(),
+            system_code: String::new(),
+            aliases: BTreeMap::new(),
+            stages: BTreeMap::new(),
+            rulesets: BTreeMap::new(),
+            dep_aliases: BTreeMap::new(),
+            imports: Vec::new(),
+            tests: Default::default(),
+            metadata: Vec::new(),
+            languages: Vec::new(),
+            compiled: Default::default(),
+        };
+        let mut sub = Sub {
+            from,
+            to: SubTo::Item(to),
+            before: None,
+            not_before: None,
+            after: None,
+            not_after: None,
+            group_count: 0,
+            reverse_run: None,
+            when: Vec::new(),
+        };
+        // The builder numbers groups on the assembled rule.
+        sub.group_count = crate::builder::assign_group_ids(&mut sub);
+        let c = compile_rule(&sub, &doc);
+        (doc, c)
+    }
+
+    fn first_match(rule: &CompiledRule, input: &str, pos: usize) -> Option<(usize, String)> {
+        let chars: Vec<char> = input.chars().collect();
+        let mut vm = Vm::new();
+        let end = vm.run_rule(&chars, rule, pos).ok()??;
+        let mut out = Vec::new();
+        vm.emit(&chars, rule, pos, end, &mut out).ok()?;
+        Some((end, out.into_iter().collect()))
+    }
+
+    fn str_item(s: &str) -> Item {
+        Item::Str(s.into())
+    }
+
+    #[test]
+    fn literal_and_class() {
+        let (_, r) = compiled(
+            Item::Concat(vec![str_item("ab"), Item::Prim(Prim::Digit)]),
+            str_item("X"),
+        );
+        assert_eq!(first_match(&r, "zab7q", 1), Some((4, "X".into())));
+        assert_eq!(first_match(&r, "zabq", 1), None);
+    }
+
+    #[test]
+    fn any_is_ordered_choice() {
+        // any("a", "ab"): the first entry wins when its continuation
+        // accepts; the second only on give-back.
+        let (_, r) = compiled(Item::Set(vec![str_item("a"), str_item("ab")]), str_item("1"));
+        assert_eq!(first_match(&r, "ab", 0), Some((1, "1".into())));
+    }
+
+    #[test]
+    fn some_is_greedy_with_give_back() {
+        // ruby `(?:x+)(?:x+)` on "kim" gives "ki-m": the second `some`
+        // forces the first to give one back.
+        let (_, r) = compiled(
+            Item::Concat(vec![Item::Some(Box::new(str_item("k"))), Item::Some(Box::new(str_item("i")))]),
+            str_item("<ki>"),
+        );
+        assert_eq!(first_match(&r, "kki", 0), Some((3, "<ki>".into())));
+        // a lone `some` consumes everything it can
+        let (_, r2) = compiled(Item::Some(Box::new(Item::Range('a', 'z'))), str_item("W"));
+        assert_eq!(first_match(&r2, "abcd!", 0), Some((4, "W".into())));
+        // ...and requires at least one char
+        assert_eq!(first_match(&r2, "!abcd", 0), None);
+    }
+
+    #[test]
+    fn maybe_is_greedy() {
+        let (_, r) = compiled(
+            Item::Concat(vec![Item::Maybe(Box::new(str_item("a"))), str_item("b")]),
+            str_item("M"),
+        );
+        assert_eq!(first_match(&r, "ab", 0), Some((2, "M".into())));
+        assert_eq!(first_match(&r, "b", 0), Some((1, "M".into())));
+    }
+
+    #[test]
+    fn capture_groups_and_refs() {
+        let (_, r) = compiled(
+            Item::Concat(vec![
+                Item::CaptureGroup { id: 1, inner: Box::new(Item::Range('a', 'z')) },
+                Item::CaptureRef(1),
+            ]),
+            Item::Str("\\1\\1".into()),
+        );
+        // (a-z)\1 on "abbbc" from 1: the group takes "b", the ref the
+        // next "b" (end 3); \1\1 renders the group twice.
+        assert_eq!(first_match(&r, "abbbc", 1), Some((3, "bb".into())));
+        // "ab" has no doubled letter: the ref never matches
+        assert_eq!(first_match(&r, "abbc", 0), None);
+        // an unparticipated group emits nothing and a ref to it fails
+        let (_, r2) = compiled(Item::CaptureRef(1), str_item("x"));
+        assert_eq!(first_match(&r2, "ab", 0), None);
+    }
+
+    #[test]
+    fn lookaround_semantics() {
+        let mk = |before: Option<Item>, not_before: Option<Item>, after: Option<Item>, not_after: Option<Item>| {
+            let doc = Document {
+                name: "t".into(),
+                system_code: String::new(),
+                aliases: BTreeMap::new(),
+                stages: BTreeMap::new(),
+                rulesets: BTreeMap::new(),
+                dep_aliases: BTreeMap::new(),
+                imports: Vec::new(),
+                tests: Default::default(),
+                metadata: Vec::new(),
+                languages: Vec::new(),
+                compiled: Default::default(),
+            };
+            let mut sub = Sub {
+                from: str_item("e"),
+                to: SubTo::Item(str_item("E")),
+                before,
+                not_before,
+                after,
+                not_after,
+                group_count: 0,
+                reverse_run: None,
+                when: Vec::new(),
+            };
+            crate::builder::assign_group_ids(&mut sub);
+            (doc, sub)
+        };
+        // before "a"
+        let (doc, sub) = mk(Some(str_item("a")), None, None, None);
+        let r = compile_rule(&sub, &doc);
+        assert_eq!(first_match(&r, "ae be", 1), Some((2, "E".into())));
+        assert_eq!(first_match(&r, "ae be", 4), None);
+        // not_before boundary: only non-initial
+        let (doc, sub) = mk(None, Some(Item::Prim(Prim::Boundary)), None, None);
+        let r = compile_rule(&sub, &doc);
+        assert_eq!(first_match(&r, "ee", 0), None);
+        assert_eq!(first_match(&r, "ee", 1), Some((2, "E".into())));
+        // after "f"
+        let (doc, sub) = mk(None, None, Some(str_item("f")), None);
+        let r = compile_rule(&sub, &doc);
+        assert_eq!(first_match(&r, "ef", 0), Some((1, "E".into())));
+        assert_eq!(first_match(&r, "eg", 0), None);
+        // not_after "f"
+        let (doc, sub) = mk(None, None, None, Some(str_item("f")));
+        let r = compile_rule(&sub, &doc);
+        assert_eq!(first_match(&r, "ef", 0), None);
+        assert_eq!(first_match(&r, "eg", 0), Some((1, "E".into())));
+        // an empty not_before disables the rule (Ruby (?<!) never true)
+        let (doc, sub) = mk(None, Some(Item::None), None, None);
+        let r = compile_rule(&sub, &doc);
+        assert_eq!(first_match(&r, "e", 0), None);
+        // captures in a lookbehind feed the from's refs
+        let (doc, sub) = mk(Some(Item::CaptureGroup { id: 1, inner: Box::new(str_item("a")) }), None, None, None);
+        let mut sub = sub;
+        sub.from = Item::CaptureRef(1);
+        sub.group_count = 1;
+        let r = compile_rule(&sub, &doc);
+        assert_eq!(first_match(&r, "aa", 1), Some((2, "E".into())));
+        assert_eq!(first_match(&r, "ba", 1), None);
+    }
+
+    #[test]
+    fn first_chars_analysis() {
+        let (_, r) = compiled(str_item("abc"), str_item("x"));
+        assert!(matches!(&r.first, FirstChars::Ranges(rs) if rs.as_ref() == [('a', 'a')]));
+        let (_, r) = compiled(Item::Maybe(Box::new(str_item("a"))), str_item("x"));
+        assert!(r.first.is_any());
+        let (_, r) = compiled(Item::Prim(Prim::Digit), str_item("x"));
+        assert!(r.first.contains('5') && !r.first.contains('a'));
+        let (_, r) = compiled(Item::Prim(Prim::NotDigit), str_item("x"));
+        assert!(r.first.contains('a') && r.first.contains(' ') && !r.first.contains('5'));
+        let (_, r) = compiled(
+            Item::Concat(vec![Item::Prim(Prim::Boundary), str_item("k")]),
+            str_item("x"),
+        );
+        assert!(matches!(&r.first, FirstChars::Ranges(rs) if rs.as_ref() == [('k', 'k')]));
+    }
+
+    #[test]
+    fn trie_and_megaregexp_plans() {
+        let doc = Document {
+            name: "t".into(),
+            system_code: String::new(),
+            aliases: BTreeMap::new(),
+            stages: BTreeMap::new(),
+            rulesets: BTreeMap::new(),
+            dep_aliases: BTreeMap::new(),
+            imports: Vec::new(),
+            tests: Default::default(),
+            metadata: Vec::new(),
+            languages: Vec::new(),
+            compiled: Default::default(),
+        };
+        let sub = |from: Item, to: &str| Sub {
+            from,
+            to: SubTo::Item(str_item(to)),
+            before: None,
+            not_before: None,
+            after: None,
+            not_after: None,
+            group_count: 0,
+            reverse_run: None,
+            when: Vec::new(),
+        };
+        // tree-eligible: longest match wins
+        let rules = vec![sub(str_item("a"), "1"), sub(str_item("ab"), "2")];
+        let plan = build_plan(&doc, &rules, None).unwrap();
+        assert!(plan.tree.is_some());
+        let mut out = Vec::new();
+        // "aab": at 0 only `a` applies (the next char is `a`, not `b`);
+        // at 1 `ab` is the longest match.
+        tree_scan(plan.tree.as_ref().unwrap(), &"aab".chars().collect::<Vec<_>>(), &mut out);
+        assert_eq!(out.into_iter().collect::<String>(), "12");
+        // a constraint forces the megaregexp order (longest first)
+        let mut constrained = sub(str_item("a"), "1");
+        constrained.after = Some(Item::Prim(Prim::Boundary));
+        let rules = vec![constrained, sub(str_item("ab"), "2")];
+        let plan = build_plan(&doc, &rules, None).unwrap();
+        assert!(plan.tree.is_none());
+        assert_eq!(plan.order.len(), 2);
+        assert_eq!(plan.order[0].max_length, 2);
+        // prefilter: 'a' buckets both, 'b' neither
+        let mut vm = Vm::new();
+        let chars: Vec<char> = "ab".chars().collect();
+        let hits: Vec<usize> = plan
+            .candidates(Some('a'))
+            .filter(|c| vm.run_rule(&chars, c, 0).ok().flatten().is_some())
+            .map(|c| c.max_length)
+            .collect();
+        assert_eq!(hits, vec![2]);
+        assert_eq!(plan.candidates(Some('b')).count(), 0);
+    }
+}

@@ -47,7 +47,8 @@ src/builder.rs        tree -> Document (Normalizer+Transform+DocumentBuilder+Nod
 src/document.rs       Document model (stages, sub rules, dependencies)
 src/item.rs           Item model (Node::Item parity)
 src/stdlib.rs         Stdlib parity: primitives, boundary, funcalls
-src/interpreter.rs    backtracking matcher + stage executor
+src/interpreter.rs    stage executor (parallel / sequential / run / funcall passes)
+src/program.rs        compiled rule programs + backtracking VM (no host regex engine)
 src/locate.rs         map resolution over the load path
 src/bin/iscrs.rs      CLI
 tests/corpus/         vendored semantics maps (Ruby-verified expectations;

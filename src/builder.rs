@@ -173,6 +173,7 @@ pub fn build(
         tests,
         metadata,
         languages,
+        compiled: Default::default(),
     })
 }
 
