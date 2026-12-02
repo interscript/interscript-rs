@@ -17,12 +17,19 @@
 //!   (`src/wasm.rs`, feature `wasm`), worker isolates, extension
 //!   embeds. Sources arrive as a [`Bundle`] (`iscrs bundle` writes one).
 //!
+//! Two facades over that engine, one kernel: the wasm-bindgen facade
+//! (`src/wasm.rs`) for JavaScript hosts, and a C ABI (`src/capi.rs`,
+//! feature `capi`) for every other host — wasmtime-rb, wasmtime-py, any
+//! C-ABI caller — so no host family needs wasm-bindgen's internals.
+//!
 //! Feature gates (`Cargo.toml`): `ml` (IMF v1 + ONNX Runtime) and
 //! `fetch` (the maps-corpus download channel) are native-only and
 //! default-on; `--no-default-features --features wasm` is the
 //! wasm32-unknown-unknown build.
 
 pub mod builder;
+#[cfg(feature = "capi")]
+pub mod capi;
 pub mod document;
 pub mod engine;
 pub mod error;

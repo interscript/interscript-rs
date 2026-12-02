@@ -27,6 +27,13 @@ fetch = ["dep:sha2", "dep:flate2", "dep:tar", "dep:ureq"]
 # too, so the facade's own tests run under `cargo test --features wasm`
 # without a wasm runtime.
 wasm = ["dep:wasm-bindgen", "dep:js-sys", "dep:console_error_panic_hook"]
+# The C ABI (src/capi.rs): the same engine behind plain `extern "C"`
+# exports, for hosts that embed the wasm module in wasmtime (Ruby,
+# Python) rather than in JavaScript. Needs nothing but the engine — no
+# wasm-bindgen of its own (what the built module still imports, and why,
+# is recorded in tools/wasm/README.md). Also built into the JS module
+# (`--features wasm,capi`): one binary, two facades.
+capi = []
 
 [dependencies]
 # The ISC grammar compiler + PEG engine (grammar/isc.parg compiles through
@@ -88,6 +95,17 @@ ort = { version = "2.0.0-rc.15", default-features = false, features = [
 wasm-bindgen = { version = "0.2", optional = true }
 js-sys = { version = "0.3", optional = true }
 console_error_panic_hook = { version = "0.1", optional = true }
+
+[dev-dependencies]
+# The non-JS host the C ABI (src/capi.rs) exists for: `tests/wasm_capi.rs`
+# instantiates the built wasm modules in wasmtime exactly the way
+# wasmtime-rb / wasmtime-py will — an engine, no JS glue. Test-only; the
+# crate's own dependency set is unchanged. Features are the minimum that
+# compile and run the modules: no component model, cache, parallel
+# compilation or profiling. `gc` + `gc-null` are for externref, which the
+# shipped JS module carries (wasm-bindgen's, and getrandom's through
+# parsanol); the null collector is the smallest that instantiates it.
+wasmtime = { version = "48", default-features = false, features = ["cranelift", "runtime", "gc", "gc-null"] }
 
 [lib]
 name = "interscript_rs"
