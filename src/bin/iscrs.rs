@@ -367,7 +367,7 @@ fn cmd_bundle(rest: &[String], load_path: &[PathBuf]) -> interscript_rs::Result<
     let mut it = rest.iter();
     while let Some(arg) = it.next() {
         match arg.as_str() {
-            "-o" | "--out" => {
+            "-o" => {
                 let value = it
                     .next()
                     .ok_or_else(|| Error::Io("usage: bundle [-o FILE] [map_id...]".into()))?;

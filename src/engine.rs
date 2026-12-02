@@ -47,10 +47,9 @@ pub const BUNDLE_VERSION: u32 = 1;
 /// `Rc`/`RefCell` graph edges (dependency documents, the compiled-rule
 /// cache) and has no (de)serialization, so a pre-parsed artifact would
 /// need a serialization layer over the whole model AND over the
-/// compiled instruction programs. `tools/wasm-parity/README.md` records
-/// what that layer would buy: parse+build is a few hundred microseconds
-/// per map in wasm, against a module instantiate an order of magnitude
-/// larger.
+/// compiled instruction programs. `tools/wasm/README.md` records the
+/// measured trade: what that layer would save per map at isolate start,
+/// and what it would not (the linear-memory high-water mark).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Bundle {
     /// Always `interscript-isc-bundle` — a wrong file fails closed
@@ -217,7 +216,7 @@ impl LoadReport {
         self.failed.is_empty()
     }
 
-    fn failed(&mut self, name: String, error: &Error) {
+    fn push_failure(&mut self, name: String, error: &Error) {
         self.failed.push((name, error.to_string()));
     }
 }
@@ -332,7 +331,7 @@ impl Engine {
                 Ok(tree) => {
                     trees.insert(name.clone(), tree);
                 }
-                Err(e) => report.failed(name.clone(), &e),
+                Err(e) => report.push_failure(name.clone(), &e),
             }
         }
         // Pass 2: build in dependency order, driven by each map's own
@@ -343,7 +342,7 @@ impl Engine {
         for name in names {
             match self.build_tree(&name, &mut trees) {
                 Ok(info) => report.loaded.push(info),
-                Err(e) => report.failed(name, &e),
+                Err(e) => report.push_failure(name, &e),
             }
         }
         report.loaded.sort_by(|a, b| a.name.cmp(&b.name));
