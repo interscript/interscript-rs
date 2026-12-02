@@ -95,6 +95,7 @@ pub fn reverse_document(doc: &Document) -> Result<Document> {
         metadata: reverse_metadata(&doc.metadata),
         // ISC-WF-1 W3: language declarations are surface-independent.
         languages: doc.languages.clone(),
+        compiled: Default::default(),
     })
 }
 

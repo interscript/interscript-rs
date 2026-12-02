@@ -3,7 +3,9 @@
 //! interpreter needs (resolved dependency documents, embedded tests).
 
 use crate::item::Item;
+use crate::program::Compiled;
 use crate::stdlib::Funcall;
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
@@ -145,9 +147,33 @@ pub struct Document {
     pub metadata: Vec<(String, String)>,
     /// ISC-WF-1 W3: the languages the map declares (`languages a b`).
     pub languages: Vec<String>,
+    /// Phase-0 matcher cache: rules compiled to programs on first use
+    /// and parallel plans per (group, language). Keys are the rule /
+    /// group addresses, which are stable for the document's lifetime
+    /// (stages are immutable once built); a reversed document owns
+    /// fresh rules and therefore fresh entries.
+    pub(crate) compiled: RefCell<Compiled>,
 }
 
 impl Document {
+    /// `imported_stages` precedence without the clone: own stages,
+    /// then the first import declaring the name.
+    pub fn lookup_stage(&self, name: &str) -> Option<&Stage> {
+        if let Some(stage) = self.stages.get(name) {
+            return Some(stage);
+        }
+        self.imports.iter().find_map(|dep| dep.stages.get(name))
+    }
+
+    /// `imported_aliases` precedence without the clone: own aliases,
+    /// then the first import declaring the name.
+    pub fn lookup_alias_ref(&self, name: &str) -> Option<&Item> {
+        if let Some(item) = self.aliases.get(name) {
+            return Some(item);
+        }
+        self.imports.iter().find_map(|dep| dep.aliases.get(name))
+    }
+
     /// `Interscript::Node::Document#imported_aliases`: each import
     /// dependency's own aliases merged UNDER the doc's own aliases.
     pub fn imported_aliases(&self) -> BTreeMap<String, Item> {
@@ -179,6 +205,6 @@ impl Document {
 
     /// Look up an alias through the import chain (word context).
     pub fn lookup_alias(&self, name: &str) -> Option<Item> {
-        self.imported_aliases().get(name).cloned()
+        self.lookup_alias_ref(name).cloned()
     }
 }
