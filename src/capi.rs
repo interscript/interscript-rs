@@ -177,26 +177,35 @@ unsafe fn input_str<'a>(ptr: *const u8, len: usize) -> Option<Cow<'a, str>> {
 
 /// Allocate `len` bytes in the module's memory for the host to write
 /// into. Zero length is a null pointer.
+///
+/// Ownership passes to the host as a raw pointer through [`Box::into_raw`];
+/// `iscrs_free` takes it back with `Vec::from_raw_parts(ptr, len, len)`,
+/// the documented inverse of a `Box<[u8]>` from `into_boxed_slice`
+/// (capacity == length).
 fn alloc_bytes(len: usize) -> *mut u8 {
     if len == 0 {
         return std::ptr::null_mut();
     }
-    // `into_boxed_slice` makes capacity == length, which is what
-    // `iscrs_free` reconstructs.
-    let buffer: Box<[u8]> = vec![0u8; len].into_boxed_slice();
-    let ptr = buffer.as_ptr() as *mut u8;
-    std::mem::forget(buffer);
-    ptr
+    Box::into_raw(vec![0u8; len].into_boxed_slice()) as *mut u8
 }
 
 /// Write a returned string through the out-parameter pair, as a module
-/// allocation the host releases with `iscrs_free`. The pair must have
-/// been validated first ([`require_out`] / [`out_ok`]).
+/// allocation the host releases with `iscrs_free`.
+///
+/// The null check is INTRINSIC: a null `ptr_out` or `len_out` writes
+/// nothing and returns [`ISCRS_ERR_INVALID_ARGUMENT`]. Callers still
+/// pre-check through [`require_out`] so no work is done before the
+/// refusal — this is the backstop every path goes through, whatever the
+/// caller checked.
 ///
 /// # Safety
 ///
-/// `ptr_out` and `len_out` must be non-null and valid for writes.
-unsafe fn write_out(ptr_out: *mut *mut u8, len_out: *mut usize, text: &str) {
+/// Non-null out-parameters must be valid for writes (the host's own
+/// memory); nothing else is dereferenced.
+unsafe fn write_out(ptr_out: *mut *mut u8, len_out: *mut usize, text: &str) -> c_int {
+    if ptr_out.is_null() || len_out.is_null() {
+        return ISCRS_ERR_INVALID_ARGUMENT;
+    }
     let bytes = text.as_bytes();
     let ptr = alloc_bytes(bytes.len());
     if !ptr.is_null() {
@@ -204,6 +213,7 @@ unsafe fn write_out(ptr_out: *mut *mut u8, len_out: *mut usize, text: &str) {
     }
     *ptr_out = ptr;
     *len_out = bytes.len();
+    ISCRS_OK
 }
 
 /// True when the out-parameter pair is writable (non-null).
@@ -263,11 +273,12 @@ fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
 /// `ptr_out` / `len_out`, when non-null, must be writable.
 #[no_mangle]
 pub unsafe extern "C" fn iscrs_version(ptr_out: *mut *mut u8, len_out: *mut usize) -> c_int {
+    // Checked here and again inside `write_out`: the backstop stands even
+    // if a future export forgets the pre-check.
     if !out_ok(ptr_out, len_out) {
         return ISCRS_ERR_INVALID_ARGUMENT;
     }
-    unsafe { write_out(ptr_out, len_out, env!("CARGO_PKG_VERSION")) };
-    ISCRS_OK
+    unsafe { write_out(ptr_out, len_out, env!("CARGO_PKG_VERSION")) }
 }
 
 /// An empty engine. Maps arrive through [`iscrs_load_bundle`] /
@@ -522,8 +533,13 @@ pub unsafe extern "C" fn iscrs_transliterate_stage(
 /// the text is copied into a module allocation and the handle's error
 /// slot is cleared.
 fn finish(handle: &mut Handle, ptr_out: *mut *mut u8, len_out: *mut usize, text: &str) -> c_int {
-    unsafe { write_out(ptr_out, len_out, text) };
-    handle.ok()
+    match unsafe { write_out(ptr_out, len_out, text) } {
+        ISCRS_OK => handle.ok(),
+        ISCRS_ERR_INVALID_ARGUMENT => handle.invalid("null out-parameter"),
+        // `write_out` returns nothing else; an arm that names the code
+        // keeps the match total without inventing a status for it.
+        code => handle.fail(format!("internal: write_out returned {code}")),
+    }
 }
 
 /// Refuse null out-parameters before any work is done.
@@ -689,39 +705,60 @@ mod tests {
         engine
     }
 
-    /// Write `bytes` into module memory the way a host does.
+    /// Write `bytes` into module memory the way a host does. A non-empty
+    /// input needs an allocation: a null one fails the test before any
+    /// byte is written through it.
     fn put(bytes: &[u8]) -> (*const u8, usize) {
         let ptr = iscrs_alloc(bytes.len());
-        if !bytes.is_empty() {
-            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len()) };
+        if bytes.is_empty() {
+            return (ptr, 0);
         }
+        if ptr.is_null() {
+            panic!("iscrs_alloc({}) returned null", bytes.len());
+        }
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len()) };
         (ptr, bytes.len())
     }
 
     /// The out-parameter cell: one 8-byte allocation carrying the
     /// pointer at offset 0 and the length at `size_of::<*mut u8>()`.
+    /// The allocation is checked once, at construction, and held as a
+    /// `NonNull`; every read still guards the derived pointers before
+    /// dereferencing them.
     struct Cell {
-        ptr: *mut u8,
+        ptr: std::ptr::NonNull<u8>,
     }
 
     impl Cell {
         fn new() -> Cell {
-            Cell { ptr: iscrs_alloc(std::mem::size_of::<*mut u8>() + std::mem::size_of::<usize>()) }
+            let size = std::mem::size_of::<*mut u8>() + std::mem::size_of::<usize>();
+            let ptr = iscrs_alloc(size);
+            if ptr.is_null() {
+                panic!("the {size}-byte out-parameter cell was not allocated");
+            }
+            // SAFETY: `ptr` is non-null, checked immediately above.
+            let ptr = unsafe { std::ptr::NonNull::new_unchecked(ptr) };
+            Cell { ptr }
         }
+        /// The out-parameter pair a host passes: `(p, p + 4)` on wasm32.
         fn out(&self) -> (*mut *mut u8, *mut usize) {
+            let base = self.ptr.as_ptr();
             unsafe {
                 (
-                    self.ptr as *mut *mut u8,
-                    self.ptr.add(std::mem::size_of::<*mut u8>()) as *mut usize,
+                    base as *mut *mut u8,
+                    base.add(std::mem::size_of::<*mut u8>()) as *mut usize,
                 )
             }
         }
         /// Read back the `(ptr, len)` the module wrote.
         fn read(&self) -> (*mut u8, usize) {
-            unsafe {
-                let (out_ptr, out_len) = self.out();
-                (*out_ptr, *out_len)
+            let (out_ptr, out_len) = self.out();
+            if out_ptr.is_null() || out_len.is_null() {
+                panic!("the out-parameter cell addresses are null");
             }
+            // SAFETY: both addresses checked non-null immediately above;
+            // they point into the cell's own allocation.
+            unsafe { (*out_ptr, *out_len) }
         }
         /// Read back the `(ptr, len)` the module wrote, as the text a
         /// host reads from linear memory (null with length 0 is "").
@@ -771,6 +808,24 @@ mod tests {
         release((name, name_len));
         release((text, text_len));
         unsafe { iscrs_engine_free(engine) };
+    }
+
+    /// The backstop itself, independent of any export's pre-check: a
+    /// null pointer on either side of the out-parameter pair writes
+    /// nothing through the other, and a valid pair still writes.
+    #[test]
+    fn write_out_refuses_a_null_out_parameter_by_itself() {
+        let cell = Cell::new();
+        let (ptr_out, len_out) = cell.out();
+        let empty = (std::ptr::null_mut::<u8>(), 0usize);
+        unsafe {
+            assert_eq!(write_out(std::ptr::null_mut(), len_out, "text"), ISCRS_ERR_INVALID_ARGUMENT);
+            assert_eq!(cell.read(), empty, "nothing written through the non-null side");
+            assert_eq!(write_out(ptr_out, std::ptr::null_mut(), "text"), ISCRS_ERR_INVALID_ARGUMENT);
+            assert_eq!(cell.read(), empty, "nothing written through the non-null side");
+            assert_eq!(write_out(ptr_out, len_out, "text"), ISCRS_OK);
+        }
+        assert_eq!(cell.take(), "text");
     }
 
     #[test]
@@ -1063,7 +1118,11 @@ mod tests {
     fn alloc_and_free_round_trip() {
         assert!(iscrs_alloc(0).is_null(), "zero length is null");
         let ptr = iscrs_alloc(16);
-        assert!(!ptr.is_null());
+        if ptr.is_null() {
+            panic!("iscrs_alloc(16) returned null");
+        }
+        // SAFETY: `ptr` is non-null, checked immediately above, and holds
+        // 16 bytes for the duration of this block.
         unsafe {
             std::ptr::write_bytes(ptr, 0xAB, 16);
             assert_eq!(std::slice::from_raw_parts(ptr, 16), [0xAB; 16]);
