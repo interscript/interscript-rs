@@ -705,26 +705,34 @@ mod tests {
         engine
     }
 
-    /// Write `bytes` into module memory the way a host does. A non-empty
-    /// input needs an allocation: a null one fails the test before any
-    /// byte is written through it.
+    /// A module allocation as a typed, checked pointer. `iscrs_alloc`
+    /// hands out a raw pointer; every test-side dereference goes through
+    /// this, so non-nullness is established once, here, and the pointer
+    /// that reaches the dereference is a `NonNull`'s.
+    fn checked(ptr: *mut u8, what: &str) -> std::ptr::NonNull<u8> {
+        if ptr.is_null() {
+            panic!("{what}: iscrs_alloc returned null");
+        }
+        // SAFETY: non-null, checked immediately above.
+        unsafe { std::ptr::NonNull::new_unchecked(ptr) }
+    }
+
+    /// Write `bytes` into module memory the way a host does. An empty
+    /// input needs no allocation (null, 0 is the empty input).
     fn put(bytes: &[u8]) -> (*const u8, usize) {
         let ptr = iscrs_alloc(bytes.len());
         if bytes.is_empty() {
             return (ptr, 0);
         }
-        if ptr.is_null() {
-            panic!("iscrs_alloc({}) returned null", bytes.len());
-        }
-        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len()) };
-        (ptr, bytes.len())
+        let ptr = checked(ptr, "input buffer");
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr.as_ptr(), bytes.len()) };
+        (ptr.as_ptr(), bytes.len())
     }
 
     /// The out-parameter cell: one 8-byte allocation carrying the
-    /// pointer at offset 0 and the length at `size_of::<*mut u8>()`.
-    /// The allocation is checked once, at construction, and held as a
-    /// `NonNull`; every read still guards the derived pointers before
-    /// dereferencing them.
+    /// pointer at offset 0 and the length at `size_of::<*mut u8>()`,
+    /// held as a checked `NonNull`; every read still guards the derived
+    /// addresses before dereferencing them.
     struct Cell {
         ptr: std::ptr::NonNull<u8>,
     }
@@ -732,13 +740,7 @@ mod tests {
     impl Cell {
         fn new() -> Cell {
             let size = std::mem::size_of::<*mut u8>() + std::mem::size_of::<usize>();
-            let ptr = iscrs_alloc(size);
-            if ptr.is_null() {
-                panic!("the {size}-byte out-parameter cell was not allocated");
-            }
-            // SAFETY: `ptr` is non-null, checked immediately above.
-            let ptr = unsafe { std::ptr::NonNull::new_unchecked(ptr) };
-            Cell { ptr }
+            Cell { ptr: checked(iscrs_alloc(size), "out-parameter cell") }
         }
         /// The out-parameter pair a host passes: `(p, p + 4)` on wasm32.
         fn out(&self) -> (*mut *mut u8, *mut usize) {
@@ -1117,16 +1119,13 @@ mod tests {
     #[test]
     fn alloc_and_free_round_trip() {
         assert!(iscrs_alloc(0).is_null(), "zero length is null");
-        let ptr = iscrs_alloc(16);
-        if ptr.is_null() {
-            panic!("iscrs_alloc(16) returned null");
-        }
-        // SAFETY: `ptr` is non-null, checked immediately above, and holds
-        // 16 bytes for the duration of this block.
+        let ptr = checked(iscrs_alloc(16), "16-byte buffer");
+        // SAFETY: `ptr` is a checked non-null allocation of 16 bytes,
+        // valid for the duration of this block.
         unsafe {
-            std::ptr::write_bytes(ptr, 0xAB, 16);
-            assert_eq!(std::slice::from_raw_parts(ptr, 16), [0xAB; 16]);
-            iscrs_free(ptr, 16);
+            std::ptr::write_bytes(ptr.as_ptr(), 0xAB, 16);
+            assert_eq!(std::slice::from_raw_parts(ptr.as_ptr(), 16), [0xAB; 16]);
+            iscrs_free(ptr.as_ptr(), 16);
         }
     }
 
