@@ -102,11 +102,12 @@ impl Engine {
         name: String,
         stage: String,
         input: String,
+        language: Option<String>,
     ) -> Result<String, Error> {
         rb_self
             .0
             .borrow()
-            .transliterate_stage(&name, &stage, &input, None)
+            .transliterate_stage(&name, &stage, &input, language.as_deref())
             .map_err(|e| to_rb(ruby, e))
     }
 
@@ -130,6 +131,19 @@ impl Engine {
 
     fn has_map(_ruby: &Ruby, rb_self: &Self, name: String) -> bool {
         rb_self.0.borrow().contains(&name)
+    }
+
+    fn run_map_tests(ruby: &Ruby, rb_self: &Self, name: String) -> Result<RHash, Error> {
+        let report = rb_self
+            .0
+            .borrow()
+            .run_tests(&name)
+            .map_err(|e| to_rb(ruby, e))?;
+        let h = ruby.hash_new();
+        h.aset("passed", report.passed)?;
+        h.aset("failed", report.failed)?;
+        h.aset("failures", report.failures)?;
+        Ok(h)
     }
 
     fn info(ruby: &Ruby, rb_self: &Self, name: String) -> Result<Option<RHash>, Error> {
@@ -161,11 +175,12 @@ fn init(ruby: &Ruby) -> Result<(), Error> {
     engine_class.define_singleton_method("new", function!(engine_new, 0))?;
     engine_class.define_method("load_map", method!(Engine::load_map, 2))?;
     engine_class.define_method("transliterate", method!(Engine::transliterate, 2))?;
-    engine_class.define_method("transliterate_stage", method!(Engine::transliterate_stage, 3))?;
+    engine_class.define_method("transliterate_stage", method!(Engine::transliterate_stage, 4))?;
     engine_class.define_method("transliterate_lang", method!(Engine::transliterate_lang, 3))?;
     engine_class.define_method("map_names", method!(Engine::map_names, 0))?;
     engine_class.define_method("has_map?", method!(Engine::has_map, 1))?;
     engine_class.define_method("info", method!(Engine::info, 1))?;
+    engine_class.define_method("run_map_tests", method!(Engine::run_map_tests, 1))?;
 
     let base: RClass = ruby.exception_standard_error().as_r_class();
     let err = module.define_class("Error", base)?;
