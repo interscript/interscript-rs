@@ -53,6 +53,9 @@ src/engine.rs         source-string runtime: map SOURCES in, no fs/env/paths
                       (Bundle artifact, Engine, dependency-first loading)
 src/wasm.rs           wasm32 facade over the engine (@interscript/engine-wasm,
                       feature `wasm`)
+ruby/                 the native Ruby extension: magnus over the same Engine,
+                      packaged as the interscript-native gem (extconf.rb at
+                      the crate, the gemspec at the repository root)
 src/locate.rs         map resolution over the load path (+ the bundle packer)
 src/bin/iscrs.rs      CLI
 tools/wasm/           the npm package: build script, manifest, README
@@ -132,8 +135,9 @@ epic (rs#61): the fast engine (rs#62) made consumable everywhere.
   [tools/wasm/README.md](tools/wasm/README.md)).
 - `src/capi.rs` (feature `capi`) — the same engine behind a **C ABI**
   (`iscrs_*`, `extern "C"`), for hosts that embed the module in wasmtime
-  rather than JavaScript: Ruby (interscript-ruby#886), Python
-  (interscript-py#59). Same build produces `capi/engine_capi.wasm`
+  rather than JavaScript: Python (interscript-py#59) and, until the
+  `ruby/` magnus extension replaced it, Ruby (interscript-ruby#886). Same
+  build produces `capi/engine_capi.wasm`
   (no glue) alongside the JS module, which carries the exports too.
   `tests/wasm_capi.rs` instantiates it in wasmtime and replays the
   golden capture — 16 322 rows, 0 deltas against the native engine.
