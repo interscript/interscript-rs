@@ -11,7 +11,10 @@ crate-type = ["cdylib"]
 
 [dependencies]
 magnus = "0.9"
-interscript_rs = { path = "..", package = "interscript" }
+# The engine alone, as the wasm module builds it: the `ml` and `fetch`
+# features (ONNX Runtime, the maps-fetch client) are CLI-only, and ort's
+# prebuilt binaries do not exist for every platform gem.
+interscript_rs = { path = "..", package = "interscript", default-features = false }
 
 [profile.release]
 opt-level = 3
