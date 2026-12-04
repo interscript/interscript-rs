@@ -6,42 +6,38 @@
 # the source gem. rubygems/release-gem runs `rake release`.
 
 require "fileutils"
-require "open3"
 require "rubygems"
 require "rubygems/package"
 
 GEMSPEC = "interscript-native.gemspec"
+SPEC = Gem::Specification.load(File.expand_path(GEMSPEC, __dir__))
 
-namespace :lock do
-  # ruby/Cargo.lock is its own lock (the binding is not a workspace
-  # member), so nothing forces it to follow Cargo.lock. Every runtime
-  # dependency version the binding builds must be one the engine build
-  # resolves too — a second parsanol would be a second engine.
-  desc "The binding's runtime dependencies resolve to versions Cargo.lock pins"
-  task :check do
-    versions = lambda do |manifest|
-      out, err, status = Open3.capture3(
-        "cargo", "tree", "--locked", "--manifest-path", manifest, "-p", "interscript",
-        "--edges", "normal", "--prefix", "none", "--format", "{p}"
-      )
-      abort err unless status.success?
-      out.scan(/^(\S+) v(\S+)/).group_by(&:first).transform_values { |pairs| pairs.map(&:last).uniq }
+# The cross build runs `rake native:<platform>` inside the container
+# (rb-sys-dock); RbSys::ExtensionTask defines those tasks and packages
+# the platform gem. It finds the crate through `cargo metadata` at the
+# repository root, which is why ruby/ is a workspace member. Without
+# cargo (the release job) the tasks are simply not defined.
+cargo_on_path = ENV["PATH"].split(File::PATH_SEPARATOR).any? { |dir| File.executable?(File.join(dir, "cargo")) }
+if cargo_on_path
+  require "rb_sys/extensiontask"
+
+  RbSys::ExtensionTask.new("interscript-native", SPEC) do |ext|
+    ext.lib_dir = "ruby/lib" # require "interscript_native" goes through the gemspec's require_paths
+    # rake-compiler narrows a platform gem to the Ruby minors it was built
+    # against. The binding is on Ruby's stable API (magnus), so the one
+    # binary serves every later Ruby: keep the gemspec's own floor. The
+    # grammar source is only needed to build, which the platform gem cannot.
+    ext.cross_compiling do |gemspec|
+      gemspec.required_ruby_version = SPEC.required_ruby_version
+      gemspec.files.reject! { |path| path.end_with?(".parg") }
     end
-    root = versions.call("Cargo.toml")
-    ruby = versions.call("ruby/Cargo.toml")
-    drift = ruby.filter_map { |name, built| [name, built, root[name]] unless (built - root.fetch(name, [])).empty? }
-    drift.each do |name, built, pinned|
-      puts "#{name}: the binding builds #{built.join(", ")}, Cargo.lock pins #{Array(pinned).join(", ")}"
-    end
-    abort "#{drift.length} runtime dependency version(s) differ from Cargo.lock" unless drift.empty?
-    puts "ruby/Cargo.lock: #{ruby.values.sum(&:length)} runtime dependency versions, all in Cargo.lock"
   end
 end
 
 desc "Build the source gem into pkg/ (the platform gems come from the cross build)"
 task :build do
   FileUtils.mkdir_p("pkg")
-  spec = Gem::Specification.load(File.expand_path(GEMSPEC, __dir__))
+  spec = SPEC
   # spec.files resolve from the repository root, wherever rake was started
   Dir.chdir(__dir__) { Gem::Package.build(spec, false, true, File.join("pkg", spec.file_name)) }
 end
@@ -52,7 +48,7 @@ task release: :build do
     gems = Dir["pkg/*.gem"].sort
     abort "pkg/ has no gems" if gems.empty?
 
-    expected = Gem::Specification.load(File.expand_path(GEMSPEC, __dir__)).version.to_s
+    expected = SPEC.version.to_s
     gems.each do |path|
       version = Gem::Package.new(path).spec.version.to_s
       abort "#{path}: version #{version} is not #{expected}" unless version == expected

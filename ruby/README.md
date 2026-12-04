@@ -20,28 +20,36 @@ selected by name (interscript-ruby#893 flips the default).
 
 The gemspec is at the repository root (`interscript-native.gemspec`): a
 source install compiles the binding AND the core it wraps, so the gem ships
-both crates' sources — and a gem cannot package files above its gemspec.
+both crates' sources and the workspace lock — and a gem cannot package
+files above its gemspec.
 
 - `extconf.rb` (this directory) builds through `rb_sys/mkmf`: cargo builds
   `Cargo.toml` here against `../Cargo.toml`, nothing else.
-- `Cargo.lock` (this directory) is the binding's own lock — the crate is not
-  a workspace member. `rake lock:check` fails when a runtime dependency
-  version of the engine differs from what `Cargo.lock` pins: the lock is
-  seeded from `Cargo.lock` and must follow it.
+- The crate is a workspace member, so the kernel has ONE `Cargo.lock`: the
+  binding builds the engine's own dependency set (the first build had
+  resolved a different parsanol from a lock of its own), and `cargo
+  metadata` at the root finds the crate — what the cross build asks for.
+  Root builds are unchanged; `cargo package` strips the workspace table and
+  the member directory from the published crate.
 - `Cargo.toml` takes the core with `default-features = false`, as the wasm
   module builds it: `ml` (ONNX Runtime) and `fetch` are CLI-only, and ort
   has no prebuilt binaries for every platform gem.
 - `.github/workflows/native-gem.yml` cross-builds one gem per platform with
-  `oxidize-rb/actions/cross-gem`, built for the oldest supported Ruby (the
-  stable ABI loads it on every later one) and smoke-tests each on its own
-  runner with `smoke.rb` — a dependency pair from `tests/corpus`, with the
-  expected output stated in the script. A tag `interscript-native-v<version>`
-  (the owner's) releases every gem through rubygems.org trusted publishing.
+  `oxidize-rb/actions/cross-gem` (`rake native:<platform> gem`, defined by
+  `RbSys::ExtensionTask` in the root Rakefile), built for the oldest
+  supported Ruby: the binding is on Ruby's stable API, so the one binary
+  loads on every later Ruby, and the smoke matrix installs it on 3.3
+  through 4.0 on each platform's own runner. rake-compiler would otherwise
+  cap the platform gem at the Ruby it was built for; the Rakefile keeps the
+  gemspec's floor. `smoke.rb` is a dependency pair from `tests/corpus`, with
+  the expected output stated in the script. A tag
+  `interscript-native-v<version>` (the owner's) releases every gem through
+  rubygems.org trusted publishing.
 
 ```sh
 bundle exec rake build      # the source gem into pkg/
+bundle exec rake compile    # the extension into ruby/lib/ (needs cargo)
 bundle exec rake smoke      # the installed gem through the corpus pair
-bundle exec rake lock:check
 ```
 
 ## Ruby face (module `InterscriptNative`)

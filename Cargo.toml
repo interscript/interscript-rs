@@ -126,3 +126,11 @@ required-features = ["ml", "fetch"]
 # (the -O3/-Oz measurements live in tools/wasm-parity/README.md).
 [package.metadata.wasm-pack.profile.release]
 wasm-opt = ["-Oz"]
+
+# The native Ruby extension (ruby/) is a workspace member so that the kernel
+# has one lock — the binding builds the engine's own dependency set — and
+# so `cargo metadata` at the root finds it, which the gem's cross build
+# (RbSys::ExtensionTask) asks for. Root builds are unchanged: without
+# --workspace they build this package alone.
+[workspace]
+members = ["ruby"]
