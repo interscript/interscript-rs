@@ -2,10 +2,10 @@
 
 # The interscript-native gem: the engine as a native Ruby extension
 # (the magnus binding in ruby/). A source install compiles the binding
-# AND the core it wraps, so the gem ships both crates' sources — which is
-# why the gemspec lives at the repository root: a gem cannot package
-# files above its gemspec. The precompiled platform gems are cross-built
-# from this file by .github/workflows/native-gem.yml.
+# AND the core it wraps, so the gem ships both crates' sources and the
+# workspace lock — which is why the gemspec lives at the repository root:
+# a gem cannot package files above its gemspec. The precompiled platform
+# gems are cross-built from this file by .github/workflows/native-gem.yml.
 
 require_relative "ruby/lib/version"
 
@@ -20,12 +20,12 @@ Gem::Specification.new do |spec|
   spec.homepage = "https://github.com/interscript/interscript-rs"
   spec.metadata["source_code_uri"] = "https://github.com/interscript/interscript-rs"
   spec.metadata["bug_tracker_uri"] = "https://github.com/interscript/interscript-rs/issues"
+  spec.metadata["cargo_crate_name"] = "interscript-native"
   spec.required_ruby_version = ">= 3.3"
 
   spec.files = Dir[
-    "ruby/lib/**/*.rb", "ruby/src/**/*.rs", "ruby/Cargo.toml", "ruby/Cargo.lock",
-    "ruby/extconf.rb", "ruby/README.md",
-    "src/**/*.rs", "Cargo.toml", "grammar/isc.parg", "LICENSE"
+    "ruby/lib/**/*.rb", "ruby/src/**/*.rs", "ruby/Cargo.toml", "ruby/extconf.rb", "ruby/README.md",
+    "src/**/*.rs", "Cargo.toml", "Cargo.lock", "grammar/isc.parg", "LICENSE"
   ]
   spec.require_paths = ["ruby/lib"]
   spec.extensions = ["ruby/extconf.rb"]
