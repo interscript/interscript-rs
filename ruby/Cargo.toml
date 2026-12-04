@@ -1,0 +1,17 @@
+[package]
+name = "interscript-native"
+version = "0.4.2"
+edition = "2021"
+description = "Magnus (native Ruby) binding for the interscript engine — the Ruby counterpart of the wasm module"
+license = "BSD-3-Clause"
+
+[lib]
+name = "interscript_native"
+crate-type = ["cdylib"]
+
+[dependencies]
+magnus = "0.9"
+interscript_rs = { path = "..", package = "interscript" }
+
+[profile.release]
+opt-level = 3
