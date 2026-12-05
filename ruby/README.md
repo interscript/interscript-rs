@@ -36,15 +36,17 @@ files above its gemspec.
   has no prebuilt binaries for every platform gem.
 - `.github/workflows/native-gem.yml` cross-builds one gem per platform with
   `oxidize-rb/actions/cross-gem` (`rake native:<platform> gem`, defined by
-  `RbSys::ExtensionTask` in the root Rakefile), built for the oldest
-  supported Ruby: the binding is on Ruby's stable API, so the one binary
-  loads on every later Ruby, and the smoke matrix installs it on 3.3
-  through 4.0 on each platform's own runner. rake-compiler would otherwise
-  cap the platform gem at the Ruby it was built for; the Rakefile keeps the
-  gemspec's floor. `smoke.rb` is a dependency pair from `tests/corpus`, with
-  the expected output stated in the script. A tag
-  `interscript-native-v<version>` (the owner's) releases every gem through
-  rubygems.org trusted publishing.
+  `RbSys::ExtensionTask` in the root Rakefile). Each platform gem carries
+  ONE BINARY PER RUBY MINOR (`ruby/lib/3.3/`, `/3.4/`, `/4.0/`): measured,
+  a binary built against Ruby 3.3 loaded on 3.4 but failed on 4.0 (and on
+  3.4 under Windows), so the stable API does not carry one binary across
+  the majors. rake-compiler stamps each gem with the Ruby range it was
+  built for, and the smoke matrix installs every gem on each of its Rubies
+  on the platform's own runner. `ruby/lib/interscript_native.rb` picks the
+  binary for the running Ruby; a source install has a single binary.
+  `smoke.rb` is a dependency pair from `tests/corpus`, with the expected
+  output stated in the script. A tag `interscript-native-v<version>` (the
+  owner's) releases every gem through rubygems.org trusted publishing.
 
 ```sh
 bundle exec rake build      # the source gem into pkg/
