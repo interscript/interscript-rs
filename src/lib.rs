@@ -27,6 +27,9 @@
 //! default-on; `--no-default-features --features wasm` is the
 //! wasm32-unknown-unknown build.
 
+/// The engine crate's version, as the C ABI and the wasm facade report it.
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
 pub mod builder;
 #[cfg(feature = "capi")]
 pub mod capi;

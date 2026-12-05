@@ -278,7 +278,7 @@ pub unsafe extern "C" fn iscrs_version(ptr_out: *mut *mut u8, len_out: *mut usiz
     if !out_ok(ptr_out, len_out) {
         return ISCRS_ERR_INVALID_ARGUMENT;
     }
-    unsafe { write_out(ptr_out, len_out, env!("CARGO_PKG_VERSION")) }
+    unsafe { write_out(ptr_out, len_out, crate::VERSION) }
 }
 
 /// An empty engine. Maps arrive through [`iscrs_load_bundle`] /

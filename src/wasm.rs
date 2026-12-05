@@ -354,7 +354,7 @@ pub fn map_dependencies(source: &str) -> Result<Vec<JsString>, JsValue> {
 /// next to a parity sha.
 #[wasm_bindgen(js_name = version)]
 pub fn version() -> String {
-    env!("CARGO_PKG_VERSION").to_string()
+    crate::VERSION.to_string()
 }
 
 /// Install the panic hook. `#[wasm_bindgen(start)]` makes the generated
