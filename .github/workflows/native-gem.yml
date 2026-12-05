@@ -5,8 +5,7 @@ name: native-gem
 # gem.
 #
 # - Pull requests: every platform is built, and each gem passes
-#   ruby/smoke.rb on its own platform (the gem built for the oldest
-#   supported Ruby is loaded on every later one: the stable ABI). The
+#   ruby/smoke.rb on its own platform, on every Ruby it carries. The
 #   source gem is installed the way a user does it — compiled from source.
 # - Tag interscript-native-v<version>, pushed by the owner: the same
 #   builds and checks, then the release job pushes every gem to
@@ -40,9 +39,12 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  # One gem per platform, built against the oldest supported Ruby: with the
-  # stable ABI it loads on every later Ruby (the smoke matrix proves that).
-  BUILD_RUBY: "3.3"
+  # One gem per platform, carrying one binary per Ruby minor: a binary
+  # built against Ruby 3.3 loaded on 3.4 but failed on 4.0. rake-compiler
+  # stamps each gem with the Ruby range it was built for, and the smoke
+  # matrix installs it on every one of them.
+  BUILD_RUBIES: "3.3,3.4,4.0"
+  RUBY: "3.3" # the Ruby the tooling jobs (build driver, source, release) run on
 
 jobs:
   build:
@@ -64,12 +66,12 @@ jobs:
 
       - uses: ruby/setup-ruby@v1
         with:
-          ruby-version: ${{ env.BUILD_RUBY }}
+          ruby-version: ${{ env.RUBY }}
 
       - uses: oxidize-rb/actions/cross-gem@v1
         with:
           platform: ${{ matrix.platform }}
-          ruby-versions: ${{ env.BUILD_RUBY }}
+          ruby-versions: ${{ env.BUILD_RUBIES }}
 
       - uses: actions/upload-artifact@v4
         with:
@@ -87,7 +89,6 @@ jobs:
         ruby:
           - "3.3"
           - "3.4"
-          - "3.5"
           - "4.0"
         platform:
           - x86_64-linux
@@ -175,7 +176,7 @@ jobs:
 
       - uses: ruby/setup-ruby@v1
         with:
-          ruby-version: ${{ env.BUILD_RUBY }}
+          ruby-version: ${{ env.RUBY }}
           bundler-cache: true
 
       - uses: dtolnay/rust-toolchain@stable
@@ -209,7 +210,7 @@ jobs:
 
       - uses: ruby/setup-ruby@v1
         with:
-          ruby-version: ${{ env.BUILD_RUBY }}
+          ruby-version: ${{ env.RUBY }}
           bundler-cache: true
 
       - name: The tag names the gem's version

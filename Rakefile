@@ -37,12 +37,11 @@ if cargo_on_path
 
   TargetExtensionTask.new("interscript-native", SPEC) do |ext|
     ext.lib_dir = "ruby/lib" # require "interscript_native" goes through the gemspec's require_paths
-    # rake-compiler narrows a platform gem to the Ruby minors it was built
-    # against. The binding is on Ruby's stable API (magnus), so the one
-    # binary serves every later Ruby: keep the gemspec's own floor. The
-    # grammar source is only needed to build, which the platform gem cannot.
+    # The platform gems carry one binary per Ruby minor, and rake-compiler
+    # stamps them with the Ruby range they were built for: a binary built
+    # against 3.3 loaded on 3.4 but failed on 4.0. The grammar source is
+    # only needed to build, which the platform gem cannot.
     ext.cross_compiling do |gemspec|
-      gemspec.required_ruby_version = SPEC.required_ruby_version
       gemspec.files.reject! { |path| path.end_with?(".parg") }
     end
   end
