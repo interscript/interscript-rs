@@ -19,15 +19,23 @@ SPEC = Gem::Specification.load(File.expand_path(GEMSPEC, __dir__))
 # cargo (the release job) the tasks are simply not defined.
 cargo_on_path = ENV["PATH"].split(File::PATH_SEPARATOR).any? { |dir| File.executable?(File.join(dir, "cargo")) }
 if cargo_on_path
-  # Inside the cross build (rb-sys-dock sets RUBY_TARGET) only the target's
-  # native tasks make sense. With the host's defined too, the platform
-  # gem's dependency on ruby/lib/<binary> resolves to a host compile, which
-  # cannot link every target.
-  ENV["RAKE_EXTENSION_TASK_NO_NATIVE"] = "true" if ENV["RUBY_TARGET"]
-
   require "rb_sys/extensiontask"
 
-  RbSys::ExtensionTask.new("interscript-native", SPEC) do |ext|
+  # Inside the cross build (rb-sys-dock sets RUBY_TARGET) only the target's
+  # tasks may exist. rake-compiler defines the host's compile and native
+  # tasks as well, and with a single Ruby version the host binary path is
+  # the target's: the platform gem's dependency on ruby/lib/<binary> then
+  # resolves to a compile with the host's linker, which cannot link every
+  # target. Left undefined, that dependency falls to the target's copy.
+  ENV["RAKE_EXTENSION_TASK_NO_NATIVE"] = "true" if ENV["RUBY_TARGET"]
+
+  class TargetExtensionTask < RbSys::ExtensionTask
+    def define_compile_tasks(for_platform = nil, ruby_ver = RUBY_VERSION)
+      super unless for_platform.nil? && ENV["RUBY_TARGET"]
+    end
+  end
+
+  TargetExtensionTask.new("interscript-native", SPEC) do |ext|
     ext.lib_dir = "ruby/lib" # require "interscript_native" goes through the gemspec's require_paths
     # rake-compiler narrows a platform gem to the Ruby minors it was built
     # against. The binding is on Ruby's stable API (magnus), so the one

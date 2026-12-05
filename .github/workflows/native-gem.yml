@@ -182,7 +182,7 @@ jobs:
         run: bundle exec rake build
 
       - name: Install it (compiles the extension, as for a user)
-        run: gem install --no-document --local pkg/interscript-native-*.gem
+        run: gem install --no-document pkg/interscript-native-*.gem
 
       - name: Smoke test
         run: bundle exec rake smoke
