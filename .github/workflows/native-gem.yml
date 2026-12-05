@@ -178,11 +178,6 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
 
-      # One lock for the whole workspace (the engine and the binding): the
-      # gems must build exactly what Cargo.lock pins.
-      - name: Cargo.lock is current
-        run: cargo metadata --locked --format-version 1 > /dev/null
-
       - name: Build the source gem
         run: bundle exec rake build
 

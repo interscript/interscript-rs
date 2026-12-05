@@ -19,6 +19,12 @@ SPEC = Gem::Specification.load(File.expand_path(GEMSPEC, __dir__))
 # cargo (the release job) the tasks are simply not defined.
 cargo_on_path = ENV["PATH"].split(File::PATH_SEPARATOR).any? { |dir| File.executable?(File.join(dir, "cargo")) }
 if cargo_on_path
+  # Inside the cross build (rb-sys-dock sets RUBY_TARGET) only the target's
+  # native tasks make sense. With the host's defined too, the platform
+  # gem's dependency on ruby/lib/<binary> resolves to a host compile, which
+  # cannot link every target.
+  ENV["RAKE_EXTENSION_TASK_NO_NATIVE"] = "true" if ENV["RUBY_TARGET"]
+
   require "rb_sys/extensiontask"
 
   RbSys::ExtensionTask.new("interscript-native", SPEC) do |ext|
