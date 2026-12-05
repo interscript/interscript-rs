@@ -109,7 +109,9 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          sparse-checkout: tests/corpus
+          sparse-checkout: |
+            tests/corpus
+            ruby/smoke.rb
           sparse-checkout-cone-mode: false
 
       - uses: ruby/setup-ruby@v1
