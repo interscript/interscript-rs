@@ -6,5 +6,6 @@
 pub mod conformance;
 pub mod infer;
 pub mod loader;
+pub mod plane;
 pub mod registry;
 pub mod tokens;

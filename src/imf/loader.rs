@@ -344,3 +344,48 @@ mod tests {
         }
     }
 }
+
+/// Artifact kind: a plane zip (`kind: plane` in metadata.yaml) or the
+/// IMF v1 contract (the loader validates the rest).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArtifactKind {
+    ImfV1,
+    Plane,
+}
+
+/// Read `metadata.yaml` and report the artifact kind. `kind: plane`
+/// selects the plane runtime; everything else goes down the IMF v1
+/// loader, which enforces its own format contract (`format: imf-v1`).
+pub fn artifact_kind(zip_path: &Path) -> Result<ArtifactKind> {
+    let file = std::fs::File::open(zip_path).map_err(|e| {
+        model_err(format!("cannot open artifact {}: {e}", zip_path.display()))
+    })?;
+    let mut zf = zip::ZipArchive::new(file).map_err(|e| {
+        model_err(format!("{} is not a readable zip: {e}", zip_path.display()))
+    })?;
+    let mut meta = zf.by_name("metadata.yaml").map_err(|_| {
+        model_err(format!("{}: metadata.yaml missing", zip_path.display()))
+    })?;
+    let mut raw = String::new();
+    meta.read_to_string(&mut raw)
+        .map_err(|e| model_err(format!("metadata.yaml read failed: {e}")))?;
+    let value: serde_yaml::Value = serde_yaml::from_str(&raw)
+        .map_err(|e| model_err(format!("metadata.yaml parse failed: {e}")))?;
+    if value.get("kind").and_then(|k| k.as_str()) == Some("plane") {
+        return Ok(ArtifactKind::Plane);
+    }
+    Ok(ArtifactKind::ImfV1)
+}
+
+/// The `id` declared in a zip's `metadata.yaml`, whatever the artifact
+/// kind (the metadata-id scan in `resolve_artifact` needs plane zips
+/// too — `load_manifest` only reads IMF v1).
+pub fn metadata_id(zip_path: &Path) -> Option<String> {
+    let file = std::fs::File::open(zip_path).ok()?;
+    let mut zf = zip::ZipArchive::new(file).ok()?;
+    let mut meta = zf.by_name("metadata.yaml").ok()?;
+    let mut raw = String::new();
+    meta.read_to_string(&mut raw).ok()?;
+    let value: serde_yaml::Value = serde_yaml::from_str(&raw).ok()?;
+    value.get("id").and_then(|v| v.as_str()).map(str::to_string)
+}

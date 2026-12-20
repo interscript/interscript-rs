@@ -59,7 +59,7 @@ fn usage() -> String {
                                       # (--exclude FILE: divergent-maps
                                       # manifest, default next to -o)
   grammar-test
-  infer <artifact_zip_or_model_id> <string> [--max-len N]
+  infer <artifact_zip_or_model_id> <string> [--max-len N] [--preserve]
   conformance <fixture_file_or_dir> [<artifact_dir>]
 
 options:
@@ -83,6 +83,7 @@ fn run(args: &[String]) -> Result<(), CliError> {
     let mut limit: Option<usize> = None;
     let mut max_len = interscript_rs::imf::infer::MAX_DECODE_STEPS;
     let mut json = false;
+    let mut preserve = false;
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
         match arg.as_str() {
@@ -118,6 +119,7 @@ fn run(args: &[String]) -> Result<(), CliError> {
                     .map_err(|_| CliError::Usage("--max-len needs a number".into()))?;
             }
             "--json" => json = true,
+            "--preserve" => preserve = true,
             // maps-fetch takes its own --dest; pass it through to the
             // subcommand parser as positionals.
             "--dest" => positional.push("--dest".into()),
@@ -138,7 +140,7 @@ fn run(args: &[String]) -> Result<(), CliError> {
 
     // The IMF commands do not need a maps load path.
     match cmd.as_str() {
-        "infer" => return cmd_infer(rest, max_len).map_err(CliError::from),
+        "infer" => return cmd_infer(rest, max_len, preserve).map_err(CliError::from),
         "conformance" => return cmd_conformance(rest).map_err(CliError::from),
         "maps-fetch" => return cmd_maps_fetch(rest).map_err(CliError::Usage),
         "capture" => return cmd_capture(rest).map_err(CliError::Usage),
@@ -429,7 +431,7 @@ fn root_from_rest(rest: &[String]) -> Result<PathBuf, CliError> {
 /// `iscrs infer <artifact_zip_or_model_id> <string>`: resolve (local
 /// path or models.yaml id -> verified cache), greedy single-row
 /// decode, print the translated string.
-fn cmd_infer(rest: &[String], max_len: usize) -> interscript_rs::Result<()> {
+fn cmd_infer(rest: &[String], max_len: usize, preserve: bool) -> interscript_rs::Result<()> {
     if rest.len() != 2 {
         return Err(interscript_rs::Error::Io(
             "usage: infer <artifact_zip_or_model_id> <string>".into(),
@@ -440,6 +442,19 @@ fn cmd_infer(rest: &[String], max_len: usize) -> interscript_rs::Result<()> {
         "# artifact: {}",
         artifact.display()
     );
+    if interscript_rs::imf::loader::artifact_kind(&artifact)?
+        == interscript_rs::imf::loader::ArtifactKind::Plane
+    {
+        let art = interscript_rs::imf::plane::read_plane(&artifact)?;
+        println!(
+            "# model {} (kind: plane, precision: {}, k_passes: {}), members sha256-verified",
+            art.id, art.precision, art.k_passes
+        );
+        let mut model = interscript_rs::imf::plane::PlaneModel::from_artifact(&art)?;
+        let out = model.translate(&rest[1], preserve)?;
+        println!("{out}");
+        return Ok(());
+    }
     let graphs = interscript_rs::imf::loader::verify_and_read(&artifact)?;
     println!(
         "# model {} (decoder: {:?}, precision: {}, opset: {}), members sha256-verified",
@@ -545,9 +560,16 @@ fn cmd_conformance(rest: &[String]) -> interscript_rs::Result<()> {
                 }
             }
         }
-        let graphs = interscript_rs::imf::loader::verify_and_read(&artifact)?;
-        let mut engine = interscript_rs::imf::infer::OrtEngine::from_graphs(&graphs)?;
-        let result = interscript_rs::imf::conformance::run_conformance(&vectors, &mut engine)?;
+        let result = if interscript_rs::imf::loader::artifact_kind(&artifact)?
+            == interscript_rs::imf::loader::ArtifactKind::Plane
+        {
+            let mut model = interscript_rs::imf::plane::PlaneModel::from_zip(&artifact)?;
+            interscript_rs::imf::conformance::run_plane_conformance(&vectors, &mut model)?
+        } else {
+            let graphs = interscript_rs::imf::loader::verify_and_read(&artifact)?;
+            let mut engine = interscript_rs::imf::infer::OrtEngine::from_graphs(&graphs)?;
+            interscript_rs::imf::conformance::run_conformance(&vectors, &mut engine)?
+        };
 
         let passed = result.checked - result.mismatches.len();
         families += 1;
