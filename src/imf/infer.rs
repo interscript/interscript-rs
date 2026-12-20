@@ -120,7 +120,7 @@ pub struct OrtEngine {
 /// errors out), and sessions keep their environment alive internally —
 /// so it lives in a process-global slot (the Result caches init
 /// failures so a broken install fails identically on every call).
-fn ort_environment() -> Result<&'static ort::environment::Environment> {
+pub(crate) fn ort_environment() -> Result<&'static ort::environment::Environment> {
     static ENV: std::sync::OnceLock<std::result::Result<ort::environment::Environment, String>> =
         std::sync::OnceLock::new();
     ENV.get_or_init(|| {

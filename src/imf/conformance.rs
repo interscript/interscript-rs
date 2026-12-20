@@ -147,6 +147,31 @@ pub fn run_conformance(
     })
 }
 
+/// Plane-kind conformance: the plane model's own transform contract
+/// (all classes predicted; the vectors' `out` is the plain output).
+pub fn run_plane_conformance(
+    vectors: &Vectors,
+    model: &mut crate::imf::plane::PlaneModel,
+) -> Result<ConformanceResult> {
+    let mut mismatches = Vec::new();
+    for (i, (src, expected)) in vectors.rows.iter().enumerate() {
+        let got = model.translate(src, false)?;
+        if &got != expected {
+            mismatches.push(Mismatch {
+                index: i,
+                src: src.clone(),
+                expected: expected.clone(),
+                got,
+            });
+        }
+    }
+    Ok(ConformanceResult {
+        model: vectors.model.clone(),
+        checked: vectors.rows.len(),
+        mismatches,
+    })
+}
+
 /// Artifact resolution for a fixture model id, given an optional
 /// artifact directory (flat `<id>.zip` or cache layout
 /// `<id>/*.zip`) and the models.yaml index (renames honored).
@@ -196,6 +221,10 @@ pub fn resolve_artifact(
         for zip_path in &zips {
             if let Ok(manifest) = loader::load_manifest(zip_path) {
                 if wanted.iter().any(|w| *w == manifest.id.as_str()) {
+                    return Ok(zip_path.clone());
+                }
+            } else if let Some(id) = loader::metadata_id(zip_path) {
+                if wanted.iter().any(|w| *w == id.as_str()) {
                     return Ok(zip_path.clone());
                 }
             }

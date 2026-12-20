@@ -102,7 +102,10 @@ iscrs test-all [--root DIR] [--limit N] [--json]       # corpus sweep
 iscrs parse <file-or-dir>...                           # parse-only
 iscrs parse-all [--root DIR] [--json]                  # parse sweep
 iscrs grammar-test                                     # the .parg embedded suite
-iscrs infer <artifact_zip_or_model_id> <string>        # IMF v1 greedy decode (ort)
+iscrs infer <artifact_zip_or_model_id> <string> [--preserve]
+                                                       # IMF v1 greedy decode (ort);
+                                                       # or plane-kind K-pass decode
+                                                       # (--preserve pins user marks)
 iscrs conformance <fixture_file_or_dir> [<artifact_dir>]  # frozen vectors, byte-exact
 iscrs bundle [-o FILE] [map_id...]                       # self-contained map bundle
                                                        # (dependency closure; no ids =
@@ -185,12 +188,22 @@ cargo run --release -- test alalc-ell-Grek-Latn-1997 alalc-ara-Arab-Latn-1997 di
   (CONFORMANCE.md) — byte+3 ids with trailing EOS, one-row encoder
   calls, greedy argmax until EOS with the 512-step cap — over the
   mockable `InferenceEngine` trait; `ort` sessions implement it.
+- **Plane kind** (`src/imf/plane.rs`): the `kind: plane` artifact
+  family (models.yaml plane entries) — one ONNX graph maps
+  (input_ids, plane_ids) -> per-position class logits, K-pass
+  mask-predict decode, per-character majority vote, `--preserve`
+  pins the user's own diacritics byte-exactly. Same zip contract as
+  the py/ruby/ts runtimes (members or `sha256` table, classes.json,
+  manifest-covered graph member — the int8-dynamic shipgate layout
+  included); every member sha256-verified before the session.
 - **Conformance harness** (`iscrs conformance`): the frozen fixtures
   in `interscript-models/conformance/` run byte-exact:
   - `khm-phonemic-1.0`: **12/12**
   - `tha-phonemic-1.0`: **12/12**
   - `tha-g2p-lex-1.0`: **12/12** (pre-rename id; same zip, resolved by
     its metadata id)
+  - plane kinds (`kind: plane` fixtures) run through the plane runtime
+    (`run_plane_conformance`) — the same byte-exact comparison.
   fas/urd fixtures reference fp16/larger artifacts not in the local
   cache; the same command resolves them via the index + cache (and
   would download per §2) — not run here.
