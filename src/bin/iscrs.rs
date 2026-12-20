@@ -70,7 +70,7 @@ options:
   --json           machine-readable summary lines (test-all/parse-all)
 
 environment (IMF commands):
-  SECRYST_INDEX    models.yaml index URL or path (default: index-v18)
+  SECRYST_INDEX    models.yaml index URL or path (default: index-v20)
   SECRYST_CACHE    artifact cache dir (default: ~/.cache/secryst)"#
         .to_string()
 }
