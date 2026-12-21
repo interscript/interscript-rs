@@ -55,6 +55,11 @@ impl Runtime {
         }
     }
 
+    /// The load path this runtime resolves maps over.
+    pub fn load_path(&self) -> &[PathBuf] {
+        &self.load_path
+    }
+
     /// Load (and dependency-close) a map document.
     pub fn load(&self, map_id: &str) -> Result<Rc<Document>> {
         if let Some(doc) = self.cache.borrow().get(map_id) {
@@ -74,7 +79,35 @@ impl Runtime {
         result
     }
 
+    /// `Interscript::DSL.parse` parity: a map id that cannot be located
+    /// is retried under its reversed name (`Document.reverse_name`) and
+    /// the document reversed — e.g. `alalc-bul-Latn-Cyrl-1997` resolves
+    /// the `Cyrl-Latn` map run reversed (interscript-ruby dsl.rb). The
+    /// retry does NOT itself fall back again (Ruby's `reverse: false`).
     fn load_uncached(&self, map_id: &str) -> Result<Rc<Document>> {
+        match self.load_forward(map_id) {
+            Err(Error::MapNotFound(_)) => {
+                let rev = crate::reverse::reverse_name(map_id);
+                if rev == map_id {
+                    return Err(Error::MapNotFound(map_id.to_string()));
+                }
+                match self.load_forward(&rev) {
+                    Ok(doc) => {
+                        let reversed = Rc::new(crate::reverse::reverse_document(&doc)?);
+                        self.cache
+                            .borrow_mut()
+                            .insert(map_id.to_string(), reversed.clone());
+                        Ok(reversed)
+                    }
+                    Err(Error::MapNotFound(_)) => Err(Error::MapNotFound(map_id.to_string())),
+                    Err(e) => Err(e),
+                }
+            }
+            other => other,
+        }
+    }
+
+    fn load_forward(&self, map_id: &str) -> Result<Rc<Document>> {
         let path = crate::locate::locate(&self.load_path, map_id)?;
         let source = crate::locate::read_map(&path)?;
         let stem = path

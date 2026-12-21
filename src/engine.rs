@@ -236,6 +236,9 @@ pub struct Engine {
     failures: BTreeMap<String, String>,
     /// Dependency-cycle guard (mirrors `Runtime::loading`).
     loading: Vec<String>,
+    /// Reversed documents produced by the reverse-name fallback, keyed by
+    /// the requested (reversed) name — `DSL.parse`'s `@cache` entry.
+    reversed: std::cell::RefCell<BTreeMap<String, Rc<Document>>>,
 }
 
 /// Names only. The model does not implement `Debug` — a deriving Debug
@@ -450,6 +453,33 @@ impl Engine {
         self.transliterate_stage(name, "main", input, language)
     }
 
+    /// The document for `name`: the loaded one, else — `DSL.parse`
+    /// parity — the document held under its reversed name
+    /// (`Document.reverse_name`), reversed. A name with neither is
+    /// `MapNotFound` under the requested spelling.
+    fn resolve(&self, name: &str) -> Result<Rc<Document>> {
+        if let Some(doc) = self.docs.get(name) {
+            return Ok(doc.clone());
+        }
+        if let Some(doc) = self.reversed.borrow().get(name) {
+            return Ok(doc.clone());
+        }
+        let rev = crate::reverse::reverse_name(name);
+        if rev == name {
+            return Err(Error::MapNotFound(name.to_string()));
+        }
+        match self.docs.get(&rev) {
+            Some(doc) => {
+                let reversed = Rc::new(crate::reverse::reverse_document(doc)?);
+                self.reversed
+                    .borrow_mut()
+                    .insert(name.to_string(), reversed.clone());
+                Ok(reversed)
+            }
+            None => Err(Error::MapNotFound(name.to_string())),
+        }
+    }
+
     /// Run one named stage of a loaded map.
     pub fn transliterate_stage(
         &self,
@@ -458,14 +488,14 @@ impl Engine {
         input: &str,
         language: Option<&str>,
     ) -> Result<String> {
-        let doc = self.docs.get(name).ok_or_else(|| Error::MapNotFound(name.to_string()))?;
-        crate::interpreter::execute_stage_pub(doc, stage, input, language)
+        let doc = self.resolve(name)?;
+        crate::interpreter::execute_stage_pub(&doc, stage, input, language)
     }
 
     /// Run a loaded map's embedded tests (no language selection — the
     /// §5.1 default). Returns (passed, failed, failures).
     pub fn run_tests(&self, name: &str) -> Result<TestReport> {
-        let doc = self.docs.get(name).ok_or_else(|| Error::MapNotFound(name.to_string()))?;
+        let doc = self.resolve(name)?;
         let mut report = TestReport { passed: 0, failed: 0, failures: Vec::new() };
         for (input, expected) in &doc.tests.data {
             match self.transliterate(name, input) {

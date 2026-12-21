@@ -45,6 +45,10 @@ fn usage() -> String {
   transliterate <map_id> <string> [--stage NAME] [--language LANG]
   reverse <map_id> <string> [--stage NAME] [--language LANG]
                                           # run the reversed document
+  detect <source> <destination> [--pattern GLOB] [--multiple]
+                                          # rank maps by Levenshtein distance
+                                          # (Interscript.detect); --multiple
+                                          # prints every candidate
   test <map_id>...
   test-all [--root DIR] [--limit N]
   parse <file-or-dir>...
@@ -84,6 +88,8 @@ fn run(args: &[String]) -> Result<(), CliError> {
     let mut max_len = interscript_rs::imf::infer::MAX_DECODE_STEPS;
     let mut json = false;
     let mut preserve = false;
+    let mut pattern: Option<String> = None;
+    let mut multiple = false;
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
         match arg.as_str() {
@@ -120,6 +126,14 @@ fn run(args: &[String]) -> Result<(), CliError> {
             }
             "--json" => json = true,
             "--preserve" => preserve = true,
+            "--multiple" => multiple = true,
+            "--pattern" => {
+                pattern = Some(
+                    iter.next()
+                        .ok_or_else(|| CliError::Usage("--pattern needs a value".into()))?
+                        .clone(),
+                );
+            }
             // maps-fetch takes its own --dest; pass it through to the
             // subcommand parser as positionals.
             "--dest" => positional.push("--dest".into()),
@@ -181,6 +195,28 @@ fn run(args: &[String]) -> Result<(), CliError> {
                 language.as_deref(),
             )?;
             println!("{out}");
+        }
+        "detect" => {
+            if rest.len() != 2 {
+                return Err(CliError::Usage(
+                    "usage: detect <source> <destination> [--pattern GLOB] [--multiple]".into(),
+                ));
+            }
+            let rt = Runtime::new(load_path);
+            let ranked = rt.detect(&rest[0], &rest[1], pattern.as_deref());
+            if multiple {
+                for d in &ranked {
+                    println!("{}\t{}", d.map, d.distance);
+                }
+            } else {
+                match ranked.first() {
+                    Some(d) => println!("{}", d.map),
+                    None => {
+                        eprintln!("no candidate map could transliterate the source");
+                        return Err(CliError::Failures);
+                    }
+                }
+            }
         }
         // The packer side of the wasm artifact channel: the load path
         // (or a map subset plus its dependency closure) as one

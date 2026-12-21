@@ -33,6 +33,7 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub mod builder;
 #[cfg(feature = "capi")]
 pub mod capi;
+pub mod detector;
 pub mod document;
 pub mod engine;
 pub mod error;
