@@ -133,3 +133,46 @@ fn upcase_funcall_reverse_is_unsupported_like_ruby() {
     };
     assert!(err.to_string().contains("upcase"), "{err}");
 }
+
+#[test]
+fn runtime_falls_back_to_the_reversed_name() {
+    // Interscript::DSL.parse parity: a name with no map of its own
+    // resolves the reversed-name map and runs the reversed document.
+    // Ruby ground truth = the reverse_run values above.
+    let rt = Runtime::new(reverse_maps());
+    assert_eq!(
+        rt.transliterate("alalc-bul-Latn-Cyrl-1997", "Kirillicata").unwrap(),
+        "Кириллиcата"
+    );
+    assert_eq!(rt.transliterate("alalc-bul-Latn-Cyrl-1997", "zapad").unwrap(), "запад");
+    assert_eq!(rt.transliterate("alalc-bul-Latn-Cyrl-1997", "Sofiya").unwrap(), "Софиyа");
+    // The explicit reverse run and the fallback agree.
+    assert_eq!(
+        rt.transliterate("alalc-bul-Latn-Cyrl-1997", "zapad").unwrap(),
+        reverse_run("alalc-bul-Cyrl-Latn-1997", "zapad")
+    );
+    // Neither spelling on the load path: still MapNotFound, under the
+    // requested spelling.
+    let err = rt.transliterate("no-such-Cyrl-Latn-2000", "x").unwrap_err();
+    assert!(matches!(err, interscript_rs::Error::MapNotFound(_)), "{err}");
+    assert!(err.to_string().contains("no-such-Cyrl-Latn-2000"), "{err}");
+}
+
+#[test]
+fn engine_falls_back_to_the_reversed_name() {
+    let source = std::fs::read_to_string(
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/reverse_maps/alalc-bul-Cyrl-Latn-1997.isc"),
+    )
+    .unwrap();
+    let mut bundle = interscript_rs::Bundle::new();
+    bundle.insert("alalc-bul-Cyrl-Latn-1997", &source);
+    let mut engine = interscript_rs::Engine::new();
+    assert!(engine.load_bundle(&bundle).is_ok());
+    // Loaded only forward; the reversed name resolves to the reversed doc.
+    assert_eq!(engine.transliterate("alalc-bul-Latn-Cyrl-1997", "Kirillicata").unwrap(), "Кириллиcата");
+    assert_eq!(engine.transliterate("alalc-bul-Latn-Cyrl-1997", "zapad").unwrap(), "запад");
+    assert_eq!(engine.transliterate("alalc-bul-Latn-Cyrl-1997", "Sofiya").unwrap(), "Софиyа");
+    let err = engine.transliterate("no-such-Cyrl-Latn-2000", "x").unwrap_err();
+    assert!(matches!(err, interscript_rs::Error::MapNotFound(_)), "{err}");
+}

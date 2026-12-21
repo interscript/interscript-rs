@@ -113,3 +113,20 @@ fn list_maps(load_path: &[PathBuf]) -> Vec<String> {
     }
     names
 }
+
+/// System map ids on the load path — `.isc` files outside a `libs`
+/// directory: `Interscript.maps(libraries: false)` parity, the
+/// detector's candidate set. Precedence is `list_maps`'s (earlier
+/// directories shadow later ones).
+pub fn list_system_maps(load_path: &[PathBuf]) -> Vec<String> {
+    list_maps(load_path)
+        .into_iter()
+        .filter(|name| match locate(load_path, name) {
+            Ok(path) => {
+                path.extension().and_then(|e| e.to_str()) == Some("isc")
+                    && !path.components().any(|c| c.as_os_str() == "libs")
+            }
+            Err(_) => false,
+        })
+        .collect()
+}

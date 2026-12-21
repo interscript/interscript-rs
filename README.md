@@ -54,6 +54,8 @@ src/engine.rs         source-string runtime: map SOURCES in, no fs/env/paths
 src/wasm.rs           wasm32 facade over the engine (@interscript/engine-wasm,
                       feature `wasm`)
 src/locate.rs         map resolution over the load path (+ the bundle packer)
+src/reverse.rs        Document#reverse parity (reversed stages / rules / names)
+src/detector.rs       Interscript.detect parity (rank maps by Levenshtein distance)
 src/bin/iscrs.rs      CLI
 tools/wasm/           the npm package: build script, manifest, README
 tools/wasm-parity/    cross-host parity harness + cold-start measurement
@@ -97,6 +99,10 @@ suite runs under `iscrs grammar-test` and in `cargo test`.
 iscrs transliterate <map_id> <string> [--stage NAME] [--language LANG]
                                                        # Interscript.transliterate parity
 iscrs reverse <map_id> <string> [--stage NAME]         # run the reversed document (Document#reverse)
+iscrs detect <source> <destination> [--pattern GLOB] [--multiple]
+                                                       # Interscript.detect: rank maps by
+                                                       # Levenshtein distance; --pattern
+                                                       # filters ids, --multiple lists all
 iscrs test <map_id>...                                 # run embedded tests
 iscrs test-all [--root DIR] [--limit N] [--json]       # corpus sweep
 iscrs parse <file-or-dir>...                           # parse-only
@@ -216,6 +222,18 @@ cargo run --release -- test alalc-ell-Grek-Latn-1997 alalc-ara-Arab-Latn-1997 di
   `tests/reverse.rs` was generated with interscript-ruby origin/main
   (fresh clone); Ruby wins. `upcase` funcall reverse is a clean
   Unsupported (the Ruby map omits it and crashes).
+- **Reverse-name lookup**: `DSL.parse` parity — `Runtime` and `Engine`
+  resolve a map id that is not on the load path / not loaded through
+  `Document.reverse_name` and run the reversed document
+  (`alalc-bul-Latn-Cyrl-1997` → the `Cyrl-Latn` map run reversed). A
+  name with neither spelling is `MapNotFound` under the requested
+  spelling.
+- **Detector** (`src/detector.rs`): `Interscript.detect` / TS
+  `detectInMaps` parity — every candidate map runs over the source,
+  Levenshtein distance to the destination, ranked ascending; a map
+  that fails to load or run is skipped. `Runtime::detect(source,
+  destination, map_pattern)` scans the load path's system maps `.isc`
+  outside `libs`; `Engine::detect` scans the loaded maps.
 
 ## Conformance plan
 
