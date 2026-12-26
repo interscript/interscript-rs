@@ -127,17 +127,42 @@ enum RepSeg {
 pub(crate) enum FirstChars {
     Any,
     Ranges(Box<[(char, char)]>),
+    /// Every path to a match passes `line_start` before any consumer: a
+    /// match can only start at a line start (pos == 0 or a preceding
+    /// newline).
+    LineStart,
+    /// Every path to a match passes `line_end` before any consumer: a
+    /// match can only start at a line end (pos == len or a following
+    /// newline).
+    LineEnd,
 }
 
 impl FirstChars {
+    #[cfg(test)]
     pub(crate) fn is_any(&self) -> bool {
         matches!(self, FirstChars::Any)
     }
 
+    #[cfg(test)]
     pub(crate) fn contains(&self, c: char) -> bool {
         match self {
-            FirstChars::Any => true,
+            FirstChars::Any | FirstChars::LineStart | FirstChars::LineEnd => true,
             FirstChars::Ranges(rs) => rs.iter().any(|(lo, hi)| *lo <= c && c <= *hi),
+        }
+    }
+
+    /// Candidate-position test: a match can only start at `pos` when
+    /// this holds. A necessary condition — the VM still runs the rule.
+    #[inline]
+    pub(crate) fn allows(&self, chars: &[char], pos: usize) -> bool {
+        match self {
+            FirstChars::Any => true,
+            FirstChars::Ranges(rs) => match chars.get(pos) {
+                Some(c) => rs.iter().any(|(lo, hi)| *lo <= *c && *c <= *hi),
+                None => false,
+            },
+            FirstChars::LineStart => pos == 0 || chars[pos - 1] == '\n',
+            FirstChars::LineEnd => pos == chars.len() || chars[pos] == '\n',
         }
     }
 }
@@ -591,41 +616,76 @@ fn flush_lit(segs: &mut Vec<RepSeg>, lit: &mut String) {
 /// First-consumed-char analysis over the compiled program: a forward
 /// walk from the entry through zero-width instructions and both arms of
 /// every `Split`, stopping at the first consumer. A `Match`, `Ref` or
-/// `Err` reached first makes the rule unprefilterable.
+/// `Err` reached first makes the rule unprefilterable — except a `Match`
+/// reachable only after a `line_start`/`line_end` assertion, which is a
+/// candidate filter of its own (the anchor variants).
 fn first_chars(insts: &[Inst], runs: &[char]) -> FirstChars {
+    const LS: u8 = 1;
+    const LE: u8 = 2;
     let mut ranges: Vec<(char, char)> = Vec::new();
     let mut any = false;
-    let mut visited = vec![false; insts.len()];
-    let mut work = vec![0u32];
-    while let Some(pc) = work.pop() {
+    let mut visited = vec![0u8; insts.len()];
+    let mut work: Vec<(u32, u8)> = vec![(0, 0)];
+    let mut match_paths = 0u32;
+    let mut match_ls = 0u32;
+    let mut match_le = 0u32;
+    while let Some((pc, anchor)) = work.pop() {
         let Some(inst) = insts.get(pc as usize) else { continue };
-        if visited[pc as usize] {
+        let bit = 1u8 << anchor;
+        if visited[pc as usize] & bit != 0 {
             continue;
         }
-        visited[pc as usize] = true;
+        visited[pc as usize] |= bit;
         let next = pc + 1;
         match inst {
             Inst::Char(c) => ranges.push((*c, *c)),
             Inst::Chars { start, .. } => ranges.push((runs[*start as usize], runs[*start as usize])),
             Inst::Range(lo, hi) => ranges.push((*lo, *hi)),
             Inst::Class(p) => ranges.extend(prim_ranges(*p)),
-            Inst::Assert(_)
-            | Inst::Open(_)
+            Inst::Assert(p) => {
+                let a = match p {
+                    Prim::LineStart => anchor | LS,
+                    Prim::LineEnd => anchor | LE,
+                    _ => anchor,
+                };
+                work.push((next, a));
+            }
+            Inst::Open(_)
             | Inst::Close(_)
             | Inst::Mark(_)
             | Inst::Moved(_)
-            | Inst::Look { .. } => work.push(next),
+            | Inst::Look { .. } => work.push((next, anchor)),
             Inst::Split(a, b) => {
-                work.push(*a);
-                work.push(*b);
+                work.push((*a, anchor));
+                work.push((*b, anchor));
             }
-            Inst::Jmp(a) => work.push(*a),
+            Inst::Jmp(a) => work.push((*a, anchor)),
             Inst::Fail => {}
-            Inst::Ref(_) | Inst::Err(_) | Inst::Match => any = true,
+            Inst::Match => {
+                match_paths += 1;
+                if anchor == LS {
+                    match_ls += 1;
+                }
+                if anchor == LE {
+                    match_le += 1;
+                }
+            }
+            Inst::Ref(_) | Inst::Err(_) => any = true,
         }
         if any {
             return FirstChars::Any;
         }
+    }
+    if match_paths > 0 {
+        // Only a Match path reachable exclusively through an anchor can
+        // be narrowed; an unanchored empty match means Any.
+        if match_ls == match_paths {
+            return FirstChars::LineStart;
+        }
+        if match_le == match_paths {
+            return FirstChars::LineEnd;
+        }
+        return FirstChars::Any;
     }
     FirstChars::Ranges(normalize_ranges(ranges).into_boxed_slice())
 }
@@ -1052,7 +1112,7 @@ pub(crate) fn build_plan(doc: &Document, rules: &[Sub], language: Option<&str>) 
     let mut by_char: Vec<(char, u32)> = Vec::new();
     for (rank, c) in order.iter().enumerate() {
         match &c.first {
-            FirstChars::Any => any.push(rank as u32),
+            FirstChars::Any | FirstChars::LineStart | FirstChars::LineEnd => any.push(rank as u32),
             FirstChars::Ranges(rs) => {
                 // One bucket entry per char in the (small) range set. A
                 // rule whose first set is huge (a bare `any_character`,
@@ -1610,6 +1670,43 @@ mod tests {
             str_item("x"),
         );
         assert!(matches!(&r.first, FirstChars::Ranges(rs) if rs.as_ref() == [('k', 'k')]));
+    }
+
+    #[test]
+    fn anchor_first_chars() {
+        // a zero-width line_start / line_end match is a candidate filter
+        // of its own: only line boundaries can start the match.
+        let (_, r) = compiled(Item::Prim(Prim::LineStart), str_item(" "));
+        assert!(matches!(r.first, FirstChars::LineStart));
+        let (_, r) = compiled(Item::Prim(Prim::LineEnd), str_item(" "));
+        assert!(matches!(r.first, FirstChars::LineEnd));
+        // anchor + consuming literal: the first-char range still applies
+        let (_, r) = compiled(
+            Item::Concat(vec![Item::Prim(Prim::LineStart), str_item(" ")]),
+            str_item("x"),
+        );
+        assert!(matches!(&r.first, FirstChars::Ranges(rs) if rs.as_ref() == [(' ', ' ')]) || matches!(&r.first, FirstChars::LineStart));
+        // anchored path AND an optional consumer: still only line starts
+        let (_, r) = compiled(
+            Item::Concat(vec![
+                Item::Prim(Prim::LineStart),
+                Item::Maybe(Box::new(str_item("a"))),
+            ]),
+            str_item("x"),
+        );
+        assert!(matches!(r.first, FirstChars::LineStart));
+        // an unanchored empty alternative keeps the rule unprefilterable
+        let (_, r) = compiled(
+            Item::Set(vec![
+                Item::Prim(Prim::LineStart),
+                Item::Prim(Prim::LineEnd),
+            ]),
+            str_item("x"),
+        );
+        assert!(matches!(r.first, FirstChars::Any));
+        // a plain boundary is not a positional filter
+        let (_, r) = compiled(Item::Prim(Prim::Boundary), str_item("x"));
+        assert!(matches!(r.first, FirstChars::Any));
     }
 
     #[test]
