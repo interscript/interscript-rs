@@ -396,6 +396,16 @@ fn parallel_pass(
     Ok(())
 }
 
+/// Second-char set membership (a `SecondChars` range list against the
+/// char after the candidate position).
+#[inline]
+fn second_allows(rs: &[(char, char)], c: Option<char>) -> bool {
+    match c {
+        Some(c) => rs.iter().any(|(lo, hi)| *lo <= c && c <= *hi),
+        None => false,
+    }
+}
+
 /// Sequential gsub pass for one compiled sub rule.
 fn sub_pass(rule: &CompiledRule, chars: &[char], out: &mut Vec<char>, vm: &mut Vm) -> Result<()> {
     let len = chars.len();
@@ -406,10 +416,21 @@ fn sub_pass(rule: &CompiledRule, chars: &[char], out: &mut Vec<char>, vm: &mut V
     if let FirstChars::Ranges(rs) = &rule.first {
         if rs.len() == 1 && rs[0].0 == rs[0].1 {
             let target = rs[0].0;
+            let second = match &rule.second {
+                Some(FirstChars::Ranges(sr)) => Some(sr.as_ref()),
+                _ => None,
+            };
             while pos < len {
-                if chars[pos] != target {
-                    pos += 1;
-                    continue;
+                // scan to the next occurrence of the first char
+                let Some(off) = chars[pos..].iter().position(|&c| c == target) else {
+                    break;
+                };
+                pos += off;
+                if let Some(sr) = second {
+                    if !second_allows(sr, chars.get(pos + 1).copied()) {
+                        pos += 1;
+                        continue;
+                    }
                 }
                 match vm.run_rule(chars, rule, pos)? {
                     Some(end) => {
@@ -435,6 +456,13 @@ fn sub_pass(rule: &CompiledRule, chars: &[char], out: &mut Vec<char>, vm: &mut V
         if !rule.first.allows(chars, pos) {
             pos += 1;
             continue;
+        }
+        // The second consumed char, when every match consumes one.
+        if let Some(second) = &rule.second {
+            if !second.allows(chars, pos + 1) {
+                pos += 1;
+                continue;
+            }
         }
         match vm.run_rule(chars, rule, pos)? {
             Some(end) => {

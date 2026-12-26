@@ -188,6 +188,9 @@ pub(crate) struct CompiledRule {
     replacement: std::result::Result<Replacement, Box<Error>>,
     /// First-consumed-char set (the pass-level prefilter).
     pub(crate) first: FirstChars,
+    /// Second-consumed-char set, when every match consumes a second char
+    /// (candidate prefilter, see `second_chars`).
+    pub(crate) second: Option<FirstChars>,
 }
 
 impl CompiledRule {
@@ -251,6 +254,7 @@ pub(crate) fn compile_rule(rule: &Sub, doc: &Document) -> CompiledRule {
     }
 
     let first = first_chars(&c.insts, &c.runs);
+    let second = second_chars(&c.insts, &c.runs);
     CompiledRule {
         errors: c.errors,
         runs: c.runs,
@@ -260,6 +264,7 @@ pub(crate) fn compile_rule(rule: &Sub, doc: &Document) -> CompiledRule {
         when: rule.when.clone(),
         replacement: compile_replacement(&rule.to, doc).map_err(Box::new),
         first,
+        second,
         insts: c.insts,
     }
 }
@@ -613,22 +618,33 @@ fn flush_lit(segs: &mut Vec<RepSeg>, lit: &mut String) {
     }
 }
 
-/// First-consumed-char analysis over the compiled program: a forward
-/// walk from the entry through zero-width instructions and both arms of
-/// every `Split`, stopping at the first consumer. A `Match`, `Ref` or
-/// `Err` reached first makes the rule unprefilterable — except a `Match`
-/// reachable only after a `line_start`/`line_end` assertion, which is a
-/// candidate filter of its own (the anchor variants).
-fn first_chars(insts: &[Inst], runs: &[char]) -> FirstChars {
+/// A zero-width walk over the compiled program: from the start
+/// instructions through zero-width instructions and both arms of every
+/// `Split`, stopping at the first consumer (recorded in `consumers`).
+struct ZwWalk {
+    ranges: Vec<(char, char)>,
+    /// Instruction indexes of the first consumers reached.
+    consumers: Vec<u32>,
+    match_paths: u32,
+    match_ls: u32,
+    match_le: u32,
+    /// A `Ref` or `Err` is reachable without consuming: no prefilter.
+    opaque: bool,
+}
+
+fn zw_walk(insts: &[Inst], runs: &[char], starts: &[(u32, u8)]) -> ZwWalk {
     const LS: u8 = 1;
     const LE: u8 = 2;
-    let mut ranges: Vec<(char, char)> = Vec::new();
-    let mut any = false;
+    let mut w = ZwWalk {
+        ranges: Vec::new(),
+        consumers: Vec::new(),
+        match_paths: 0,
+        match_ls: 0,
+        match_le: 0,
+        opaque: false,
+    };
     let mut visited = vec![0u8; insts.len()];
-    let mut work: Vec<(u32, u8)> = vec![(0, 0)];
-    let mut match_paths = 0u32;
-    let mut match_ls = 0u32;
-    let mut match_le = 0u32;
+    let mut work: Vec<(u32, u8)> = starts.to_vec();
     while let Some((pc, anchor)) = work.pop() {
         let Some(inst) = insts.get(pc as usize) else { continue };
         let bit = 1u8 << anchor;
@@ -638,10 +654,22 @@ fn first_chars(insts: &[Inst], runs: &[char]) -> FirstChars {
         visited[pc as usize] |= bit;
         let next = pc + 1;
         match inst {
-            Inst::Char(c) => ranges.push((*c, *c)),
-            Inst::Chars { start, .. } => ranges.push((runs[*start as usize], runs[*start as usize])),
-            Inst::Range(lo, hi) => ranges.push((*lo, *hi)),
-            Inst::Class(p) => ranges.extend(prim_ranges(*p)),
+            Inst::Char(c) => {
+                w.ranges.push((*c, *c));
+                w.consumers.push(pc);
+            }
+            Inst::Chars { start, .. } => {
+                w.ranges.push((runs[*start as usize], runs[*start as usize]));
+                w.consumers.push(pc);
+            }
+            Inst::Range(lo, hi) => {
+                w.ranges.push((*lo, *hi));
+                w.consumers.push(pc);
+            }
+            Inst::Class(p) => {
+                w.ranges.extend(prim_ranges(*p));
+                w.consumers.push(pc);
+            }
             Inst::Assert(p) => {
                 let a = match p {
                     Prim::LineStart => anchor | LS,
@@ -662,32 +690,81 @@ fn first_chars(insts: &[Inst], runs: &[char]) -> FirstChars {
             Inst::Jmp(a) => work.push((*a, anchor)),
             Inst::Fail => {}
             Inst::Match => {
-                match_paths += 1;
+                w.match_paths += 1;
                 if anchor == LS {
-                    match_ls += 1;
+                    w.match_ls += 1;
                 }
                 if anchor == LE {
-                    match_le += 1;
+                    w.match_le += 1;
                 }
             }
-            Inst::Ref(_) | Inst::Err(_) => any = true,
+            Inst::Ref(_) | Inst::Err(_) => w.opaque = true,
         }
-        if any {
-            return FirstChars::Any;
+        if w.opaque {
+            break;
         }
     }
-    if match_paths > 0 {
+    w
+}
+
+/// First-consumed-char analysis over the compiled program: a forward
+/// walk from the entry through zero-width instructions and both arms of
+/// every `Split`, stopping at the first consumer. A `Match`, `Ref` or
+/// `Err` reached first makes the rule unprefilterable — except a `Match`
+/// reachable only after a `line_start`/`line_end` assertion, which is a
+/// candidate filter of its own (the anchor variants).
+fn first_chars(insts: &[Inst], runs: &[char]) -> FirstChars {
+    let w = zw_walk(insts, runs, &[(0, 0)]);
+    if w.opaque {
+        return FirstChars::Any;
+    }
+    if w.match_paths > 0 {
         // Only a Match path reachable exclusively through an anchor can
         // be narrowed; an unanchored empty match means Any.
-        if match_ls == match_paths {
+        if w.match_ls == w.match_paths {
             return FirstChars::LineStart;
         }
-        if match_le == match_paths {
+        if w.match_le == w.match_paths {
             return FirstChars::LineEnd;
         }
         return FirstChars::Any;
     }
-    FirstChars::Ranges(normalize_ranges(ranges).into_boxed_slice())
+    FirstChars::Ranges(normalize_ranges(w.ranges).into_boxed_slice())
+}
+
+/// Second-consumed-char analysis: the set of chars that can follow a
+/// matched first char — a necessary condition for a candidate position,
+/// when every path to a match consumes a second char. `None` when a match
+/// can end after the first char, a `Ref`/`Err` is reachable after it, or
+/// the rule is already unprefilterable at the first char.
+fn second_chars(insts: &[Inst], runs: &[char]) -> Option<FirstChars> {
+    let w0 = zw_walk(insts, runs, &[(0, 0)]);
+    if w0.opaque || w0.match_paths > 0 || w0.consumers.is_empty() {
+        return None;
+    }
+    let mut ranges: Vec<(char, char)> = Vec::new();
+    for &pc in &w0.consumers {
+        match &insts[pc as usize] {
+            Inst::Chars { start, len } if *len >= 2 => {
+                // the second match char is the next char of the literal run
+                let c = runs[*start as usize + 1];
+                ranges.push((c, c));
+            }
+            _ => {
+                // after consuming the first char, the continuation must
+                // consume a second one (no empty match, no opaque step)
+                let w = zw_walk(insts, runs, &[(pc + 1, 0)]);
+                if w.opaque || w.match_paths > 0 {
+                    return None;
+                }
+                ranges.extend(w.ranges);
+            }
+        }
+    }
+    if ranges.is_empty() {
+        return None;
+    }
+    Some(FirstChars::Ranges(normalize_ranges(ranges).into_boxed_slice()))
 }
 
 fn ch(u: u32) -> char {
@@ -1707,6 +1784,43 @@ mod tests {
         // a plain boundary is not a positional filter
         let (_, r) = compiled(Item::Prim(Prim::Boundary), str_item("x"));
         assert!(matches!(r.first, FirstChars::Any));
+    }
+
+    #[test]
+    fn second_chars_analysis() {
+        // literal run: the second char is required
+        let (_, r) = compiled(str_item("ab"), str_item("x"));
+        assert!(matches!(&r.second, Some(FirstChars::Ranges(rs)) if rs.as_ref() == [('b', 'b')]));
+        // single-char pattern: a match can end after the first char
+        let (_, r) = compiled(str_item("a"), str_item("x"));
+        assert!(r.second.is_none());
+        // optional tail: can end after the first char
+        let (_, r) = compiled(
+            Item::Concat(vec![str_item("a"), Item::Maybe(Box::new(str_item("b")))]),
+            str_item("x"),
+        );
+        assert!(r.second.is_none());
+        // optional middle: the second char may be either arm
+        let (_, r) = compiled(
+            Item::Concat(vec![
+                str_item("a"),
+                Item::Maybe(Box::new(str_item("-"))),
+                str_item("c"),
+            ]),
+            str_item("x"),
+        );
+        assert!(
+            matches!(&r.second, Some(FirstChars::Ranges(rs)) if rs.as_ref() == [('-', '-'), ('c', 'c')])
+        );
+        // a capture group's literal is still the second char
+        let (_, r) = compiled(
+            Item::Concat(vec![
+                str_item("a"),
+                Item::CaptureGroup { id: 0, inner: Box::new(str_item("b")) },
+            ]),
+            str_item("x"),
+        );
+        assert!(matches!(&r.second, Some(FirstChars::Ranges(rs)) if rs.as_ref() == [('b', 'b')]));
     }
 
     #[test]
