@@ -31,7 +31,7 @@
 
 use crate::document::{Document, StageItem, Sub};
 use crate::error::{Error, Result};
-use crate::program::{self, CompiledRule, Vm};
+use crate::program::{self, CompiledRule, FirstChars, Vm};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -401,19 +401,40 @@ fn sub_pass(rule: &CompiledRule, chars: &[char], out: &mut Vec<char>, vm: &mut V
     let len = chars.len();
     let mut copied = 0usize; // chars[..copied] are already emitted
     let mut pos = 0usize;
+    // Fast path: a single-char first set (the common case — a literal
+    // first char) — one tight comparison per position, no enum match.
+    if let FirstChars::Ranges(rs) = &rule.first {
+        if rs.len() == 1 && rs[0].0 == rs[0].1 {
+            let target = rs[0].0;
+            while pos < len {
+                if chars[pos] != target {
+                    pos += 1;
+                    continue;
+                }
+                match vm.run_rule(chars, rule, pos)? {
+                    Some(end) => {
+                        out.extend(&chars[copied..pos]);
+                        vm.emit(chars, rule, pos, end, out)?;
+                        copied = end;
+                        pos = std::cmp::max(end, pos + 1);
+                    }
+                    None => pos += 1,
+                }
+            }
+            // a consuming-first-char rule cannot match at pos == len
+            out.extend(&chars[copied..]);
+            return Ok(());
+        }
+    }
     // A gsub pass attempts the pattern at every position INCLUDING the
     // end (a zero-width pattern produces one final empty match).
     while pos <= len {
-        // First-char prefilter: a rule whose first consumed char is
-        // known cannot start at any other char — nor at the end,
-        // where only a rule that can match empty is attemptable.
-        match chars.get(pos) {
-            Some(c) if !rule.first.contains(*c) => {
-                pos += 1;
-                continue;
-            }
-            None if !rule.first.is_any() => break,
-            _ => {}
+        // Candidate prefilter: the first consumed char (when known) or
+        // the line anchor (when every match path starts with one) rules
+        // out every position it rejects.
+        if !rule.first.allows(chars, pos) {
+            pos += 1;
+            continue;
         }
         match vm.run_rule(chars, rule, pos)? {
             Some(end) => {
