@@ -283,8 +283,11 @@ sha256-verified against `models.yaml` before use.
   priority field); reverse of `repeat` items in to-upcase/downcase
   subs and of boundary hoisting that consumes a whole from-group
   raise Unsupported where Ruby crashes (NoMethodError).
-- `rababa` / `secryst` funcalls need external ML engines: clean
-  `Unsupported` errors.
+- `rababa config:` needs the Rababa Arabic diacritizer (an external ML
+  model): the map builds and the forward funcall is a clean
+  `Unsupported` at run. The reversed document's `rababa_reverse`
+  (harakat stripping, `RababaAdapter.reverse`) is deterministic and
+  runs. `secryst` is not an ISC stage directive.
 - The `upcase` stage directive parses (the grammar accepts it) but is
   rejected at runtime — the Ruby runtime crashes on it too
   (`Stdlib::Functions` has no `upcase`).
