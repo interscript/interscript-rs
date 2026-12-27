@@ -1,0 +1,5 @@
+system "t:rababa-noconfig" {
+stage main {
+  rababa
+}
+}

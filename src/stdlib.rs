@@ -176,9 +176,9 @@ pub enum FuncallName {
     Unseparate,
     Compose,
     Decompose,
-    /// `rababa config: "key"` — the Rababa Arabic diacritizer (external
-    /// ML model). rs carries no Rababa engine; apply is a clean
-    /// Unsupported, but the name parses so the map builds.
+    /// `rababa config: "key"` — the Rababa Arabic diacritizer
+    /// (`imf::rababa`, the ONNX model of the config key; needs the `ml`
+    /// feature, native builds only).
     Rababa,
     /// The inverse of `rababa` (Ruby `reverse_function`), carried by
     /// the reversed document: strips the harakat
@@ -284,14 +284,19 @@ impl FuncallName {
             // Ruby RababaAdapter.reverse: drop the harakat marks, no
             // model needed — this is what the reversed rababa map runs.
             FuncallName::RababaReverse => Ok(s.chars().filter(|c| !is_harakat(*c)).collect()),
-            // The forward direction needs the Rababa diacritizer model
-            // (an external ML engine); clean Unsupported at run.
-            FuncallName::Rababa => Err(Error::Unsupported(
-                "funcall \"rababa\" needs the Rababa Arabic diacritizer model \
-                 (external ML engine; rs carries no Rababa engine) — run the map \
-                 with interscript-ts or pre-diacritize the text"
-                    .to_string(),
-            )),
+            // The forward direction is the Rababa diacritizer (Ruby
+            // `RababaAdapter.call`): the ONNX model of the config key,
+            // provisioned and cached like the Ruby runtime does.
+            FuncallName::Rababa => match kw("config") {
+                None => Err(Error::MapLogic("rababa requires config:".to_string())),
+                #[cfg(feature = "ml")]
+                Some(key) => crate::imf::rababa::diacritize(&key, &s),
+                #[cfg(not(feature = "ml"))]
+                Some(_) => Err(Error::Unsupported(
+                    "funcall \"rababa\" needs ONNX Runtime (the ml feature; native builds only)"
+                        .to_string(),
+                )),
+            },
         }
     }
 }
