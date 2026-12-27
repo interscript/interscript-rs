@@ -205,6 +205,13 @@ pub(crate) struct CompiledRule {
     /// Second-consumed-char set, when every match consumes a second char
     /// (candidate prefilter, see `second_chars`).
     pub(crate) second: Option<FirstChars>,
+    /// The literal chars every match consumes first, in text order (the
+    /// block-level presence gate, see `interpreter::Presence`).
+    pub(crate) required: Box<[char]>,
+    /// Every char the `to` side can emit that is not a copy of the input;
+    /// `None` when the output is a case transform of the match (unknown
+    /// chars — the gate is dropped after such a rule runs).
+    pub(crate) outputs: Option<Box<[char]>>,
 }
 
 impl CompiledRule {
@@ -276,6 +283,9 @@ pub(crate) fn compile_rule(rule: &Sub, doc: &Document) -> CompiledRule {
 
     let first = first_chars(&c.insts, &c.runs);
     let second = second_chars(&c.insts, &c.runs);
+    let replacement = compile_replacement(&rule.to, doc).map_err(Box::new);
+    let outputs = output_chars(replacement.as_ref());
+    let required = required_chars(&c.insts, &c.runs);
     CompiledRule {
         errors: c.errors,
         runs: c.runs,
@@ -283,9 +293,11 @@ pub(crate) fn compile_rule(rule: &Sub, doc: &Document) -> CompiledRule {
         scratch: c.scratch,
         max_length: rule.max_length(),
         when: rule.when.clone(),
-        replacement: compile_replacement(&rule.to, doc).map_err(Box::new),
+        replacement,
         first,
         second,
+        required: required.into_boxed_slice(),
+        outputs: outputs.map(Vec::into_boxed_slice),
         insts: c.insts,
     }
 }
@@ -863,6 +875,65 @@ fn second_chars(insts: &[Inst], runs: &[char]) -> Option<FirstChars> {
         return None;
     }
     Some(FirstChars::Ranges(normalize_ranges(ranges).into_boxed_slice()))
+}
+
+/// The literal chars every match consumes first, in text order: a linear
+/// walk from the entry through the instructions that consume nothing
+/// (assertions, lookarounds, capture delimiters) up to the first branch,
+/// class, range, backreference, sticky error or accept. The walk never
+/// crosses a `Split`, so the chars it collects sit on every accepting
+/// path, consecutively in the text — a necessary condition for a match
+/// that is checked against the block's literal presence before the pass
+/// runs (`interpreter::Presence::admits`).
+fn required_chars(insts: &[Inst], runs: &[char]) -> Vec<char> {
+    let mut out = Vec::new();
+    for inst in insts {
+        match inst {
+            Inst::Char(c) => out.push(*c),
+            Inst::Chars { start, len } => {
+                let from = *start as usize;
+                out.extend(&runs[from..from + *len as usize]);
+            }
+            Inst::Assert(_) | Inst::Look { .. } | Inst::Open(_) | Inst::Close(_) => {}
+            _ => break,
+        }
+    }
+    out
+}
+
+/// The chars the `to` side can introduce into the text: every literal of
+/// the replacement (all `any(...)` alternatives included); capture and
+/// whole-match references only copy chars already in the text. `None`
+/// for a case transform, whose output chars are not enumerable here.
+fn output_chars(replacement: std::result::Result<&Replacement, &Box<Error>>) -> Option<Vec<char>> {
+    let mut out = Vec::new();
+    match replacement {
+        Err(_) => {}
+        Ok(Replacement::Reverse | Replacement::Strip) => {}
+        Ok(Replacement::Upcase | Replacement::Downcase | Replacement::Swapcase) => return None,
+        Ok(Replacement::Segs(segs)) => {
+            for seg in segs {
+                if let RepSeg::Lit(s) = seg {
+                    out.extend(s.chars());
+                }
+            }
+        }
+        Ok(Replacement::Tree(tokens)) => collect_tree_literals(tokens, &mut out),
+    }
+    Some(out)
+}
+
+fn collect_tree_literals(tokens: &[TreeToken], out: &mut Vec<char>) {
+    for t in tokens {
+        match t {
+            TreeToken::Raw(s) => out.extend(s.chars()),
+            TreeToken::Alt(alts) => {
+                for alt in alts {
+                    collect_tree_literals(alt, out);
+                }
+            }
+        }
+    }
 }
 
 fn ch(u: u32) -> char {
@@ -2071,6 +2142,57 @@ mod tests {
             str_item("x"),
         );
         assert!(matches!(&r.second, Some(FirstChars::Ranges(rs)) if rs.as_ref() == [('b', 'b')]));
+    }
+
+    #[test]
+    fn required_chars_analysis() {
+        // a literal pattern: every match consumes its chars in order
+        let (_, r) = compiled(str_item("abc"), str_item("x"));
+        assert_eq!(&*r.required, &['a', 'b', 'c']);
+        // zero-width items and capture delimiters do not stop the walk
+        let (_, r) = compiled(
+            Item::Concat(vec![
+                Item::Prim(Prim::Boundary),
+                str_item("ᆫ"),
+                Item::CaptureGroup {
+                    id: 1,
+                    inner: Box::new(str_item("-")),
+                },
+                str_item("ᄀ"),
+            ]),
+            str_item("x"),
+        );
+        assert_eq!(&*r.required, &['ᆫ', '-', 'ᄀ']);
+        // an optional consumer branches (Split): the walk stops before it
+        let (_, r) = compiled(
+            Item::Concat(vec![str_item("a"), Item::Maybe(Box::new(str_item("b")))]),
+            str_item("x"),
+        );
+        assert_eq!(&*r.required, &['a']);
+        // a class consumes an unknown char: the walk stops there
+        let (_, r) = compiled(
+            Item::Concat(vec![str_item("a"), Item::Prim(Prim::Digit), str_item("b")]),
+            str_item("x"),
+        );
+        assert_eq!(&*r.required, &['a']);
+    }
+
+    #[test]
+    fn output_chars_analysis() {
+        let (_, r) = compiled(str_item("a"), str_item("xy"));
+        assert_eq!(r.outputs.as_deref(), Some(&['x', 'y'][..]));
+        // capture refs only copy chars already in the text: no new outputs
+        let (_, r) = compiled(
+            Item::CaptureGroup {
+                id: 1,
+                inner: Box::new(str_item("a")),
+            },
+            Item::CaptureRef(1),
+        );
+        assert_eq!(r.outputs.as_deref(), Some(&[][..]));
+        // a case transform emits chars that are not enumerable here
+        assert!(output_chars(Ok(&Replacement::Upcase)).is_none());
+        assert!(output_chars(Ok(&Replacement::Strip)).is_some());
     }
 
     #[test]

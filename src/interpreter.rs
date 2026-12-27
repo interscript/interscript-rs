@@ -330,7 +330,14 @@ fn execute_stage_guarded(
     // runs share it.
     let mut cur: Vec<char> = input.chars().collect();
     let mut buf: Vec<char> = Vec::with_capacity(cur.len());
-    for item in &stage.items {
+    // The presence gate spans a RUN of consecutive sequential items (the
+    // builder emits one item per `sub`): a rule sequence scans the text
+    // once per rule, but most rules never touch a given text. Built when
+    // the run is long enough to pay for it, from the text the run starts
+    // with, then kept an over-approximation as the passes rewrite it;
+    // dropped whenever another kind of item rewrites the text.
+    let mut gate: Option<Presence> = None;
+    for (idx, item) in stage.items.iter().enumerate() {
         // Ruby execute_rule top: reverse_run == true skips the rule.
         let skipped = match item {
             StageItem::Funcall(f) => f.reverse_run == Some(true),
@@ -340,6 +347,11 @@ fn execute_stage_guarded(
         if skipped {
             continue;
         }
+        // The gate only spans sequential runs: any other item rewrites
+        // the text.
+        if !matches!(item, StageItem::Sequential(_)) {
+            gate = None;
+        }
         match item {
             StageItem::Parallel(rules) => {
                 buf.clear();
@@ -347,6 +359,9 @@ fn execute_stage_guarded(
                 std::mem::swap(&mut cur, &mut buf);
             }
             StageItem::Sequential(rules) => {
+                if gate.is_none() {
+                    gate = Presence::build(&cur, sequential_run_rules(&stage.items[idx..]));
+                }
                 for rule in rules {
                     if rule.reverse_run == Some(true) {
                         continue;
@@ -357,9 +372,17 @@ fn execute_stage_guarded(
                     if !compiled.guard_applies(language) {
                         continue;
                     }
+                    if gate.as_ref().is_some_and(|p| !p.admits(&compiled.required)) {
+                        continue;
+                    }
                     buf.clear();
-                    sub_pass(&compiled, &cur, &mut buf, vm)?;
-                    std::mem::swap(&mut cur, &mut buf);
+                    let changed = sub_pass(&compiled, &cur, &mut buf, vm)?;
+                    if changed {
+                        std::mem::swap(&mut cur, &mut buf);
+                        if let Some(p) = gate.as_mut() {
+                            p.feed(compiled.outputs.as_deref());
+                        }
+                    }
                 }
             }
             StageItem::Run { dep, stage, .. } => match dep {
@@ -403,6 +426,19 @@ fn execute_stage_guarded(
         }
     }
     Ok(chars_to_string(&cur))
+}
+
+/// The rules of the run of consecutive sequential items starting at
+/// `items[0]` — the work the presence gate can save.
+fn sequential_run_rules(items: &[StageItem]) -> usize {
+    items
+        .iter()
+        .take_while(|it| matches!(it, StageItem::Sequential(_)))
+        .map(|it| match it {
+            StageItem::Sequential(rules) => rules.len(),
+            _ => 0,
+        })
+        .sum()
 }
 
 fn chars_to_string(chars: &[char]) -> String {
@@ -492,8 +528,10 @@ fn second_allows(rs: &[(char, char)], c: Option<char>) -> bool {
     }
 }
 
-/// Sequential gsub pass for one compiled sub rule.
-fn sub_pass(rule: &CompiledRule, chars: &[char], out: &mut Vec<char>, vm: &mut Vm) -> Result<()> {
+/// Sequential gsub pass for one compiled sub rule. Returns whether the
+/// rule matched anywhere (the caller keeps the old text when it did not
+/// — no copy, no swap).
+fn sub_pass(rule: &CompiledRule, chars: &[char], out: &mut Vec<char>, vm: &mut Vm) -> Result<bool> {
     // the replacement string is built once per pass (one choice point
     // per `any`, wherever in the pass the rule matches)
     vm.reset_pass();
@@ -501,6 +539,7 @@ fn sub_pass(rule: &CompiledRule, chars: &[char], out: &mut Vec<char>, vm: &mut V
     let len = chars.len();
     let mut copied = 0usize; // chars[..copied] are already emitted
     let mut pos = 0usize;
+    let mut matched = false;
     // Fast path: a single-char first set (the common case — a literal
     // first char) — one tight comparison per position, no enum match.
     if let FirstChars::Ranges(rs) = &rule.first {
@@ -512,7 +551,7 @@ fn sub_pass(rule: &CompiledRule, chars: &[char], out: &mut Vec<char>, vm: &mut V
             };
             while pos < len {
                 // scan to the next occurrence of the first char
-                let Some(off) = chars[pos..].iter().position(|&c| c == target) else {
+                let Some(off) = find_char(&chars[pos..], target) else {
                     break;
                 };
                 pos += off;
@@ -528,13 +567,17 @@ fn sub_pass(rule: &CompiledRule, chars: &[char], out: &mut Vec<char>, vm: &mut V
                         vm.emit(chars, rule, pos, end, out)?;
                         copied = end;
                         pos = std::cmp::max(end, pos + 1);
+                        matched = true;
                     }
                     None => pos += 1,
                 }
             }
             // a consuming-first-char rule cannot match at pos == len
+            if !matched {
+                return Ok(false);
+            }
             out.extend(&chars[copied..]);
-            return Ok(());
+            return Ok(true);
         }
     }
     // A gsub pass attempts the pattern at every position INCLUDING the
@@ -560,10 +603,159 @@ fn sub_pass(rule: &CompiledRule, chars: &[char], out: &mut Vec<char>, vm: &mut V
                 vm.emit(chars, rule, pos, end, out)?;
                 copied = end;
                 pos = std::cmp::max(end, pos + 1);
+                matched = true;
             }
             None => pos += 1,
         }
     }
+    if !matched {
+        return Ok(false);
+    }
     out.extend(&chars[copied..]);
-    Ok(())
+    Ok(true)
+}
+
+/// Literal presence of the working text over one sequential run — the
+/// pass-level gate. A rule whose always-consumed literal prefix
+/// (`CompiledRule::required`) is absent cannot match anywhere, so its
+/// pass is skipped: a rule-sequence map (the 343-sub McCune–Reischauer
+/// Korean pipeline) otherwise scans the text once per rule, and the
+/// rules whose first char the text never contains still pay the full
+/// scan.
+///
+/// Built once per run when the run is long enough to pay for it, and
+/// kept an OVER-approximation as the passes rewrite the text:
+/// replacement outputs join the char set; nothing is ever removed, so
+/// a skip stays sound. A case-transform `to` emits chars that are not
+/// enumerable at compile time — the gate is dropped after one runs.
+struct Presence {
+    /// BMP code points present (one bit per code point).
+    bmp: Vec<u64>,
+    /// Astral code points present.
+    astral: std::collections::HashSet<char>,
+    live: bool,
+}
+
+/// Build the gate only when the scans it saves outweigh its own pass:
+/// the block would otherwise do `len * rules` candidate checks.
+const PRESENCE_MIN_WORK: usize = 2_000_000;
+
+impl Presence {
+    fn build(chars: &[char], rules: usize) -> Option<Presence> {
+        if chars.len().saturating_mul(rules) < PRESENCE_MIN_WORK {
+            return None;
+        }
+        let mut p = Presence {
+            bmp: vec![0u64; 1024],
+            astral: std::collections::HashSet::new(),
+            live: true,
+        };
+        p.insert_all(chars);
+        Some(p)
+    }
+
+    fn insert_all(&mut self, chars: &[char]) {
+        for &c in chars {
+            let u = c as u32;
+            if u < 0x1_0000 {
+                self.bmp[(u >> 6) as usize] |= 1u64 << (u & 63);
+            } else {
+                self.astral.insert(c);
+            }
+        }
+    }
+
+    #[inline]
+    fn has(&self, c: char) -> bool {
+        let u = c as u32;
+        if u < 0x1_0000 {
+            self.bmp[(u >> 6) as usize] & (1u64 << (u & 63)) != 0
+        } else {
+            self.astral.contains(&c)
+        }
+    }
+
+    /// Whether a rule with this always-consumed literal prefix can match.
+    fn admits(&self, required: &[char]) -> bool {
+        if !self.live || required.is_empty() {
+            return true;
+        }
+        self.has(required[0])
+    }
+
+    /// The chars a rule that just matched can have added (`None`: not
+    /// enumerable — stop gating this run).
+    fn feed(&mut self, outputs: Option<&[char]>) {
+        match outputs {
+            None => self.live = false,
+            Some(cs) => self.insert_all(cs),
+        }
+    }
+}
+
+/// The next occurrence of `target` in `chars` (the single-char candidate
+/// scan): 16-wide chunks first — the slice iterator's `position` checks
+/// bounds per step, a chunk loop lets the comparison pipeline.
+#[inline]
+fn find_char(chars: &[char], target: char) -> Option<usize> {
+    let mut base = 0usize;
+    let mut rest = chars;
+    while rest.len() >= 16 {
+        let (chunk, tail) = rest.split_at(16);
+        for (k, &c) in chunk.iter().enumerate() {
+            if c == target {
+                return Some(base + k);
+            }
+        }
+        base += 16;
+        rest = tail;
+    }
+    rest.iter().position(|&c| c == target).map(|o| base + o)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn presence_of(text: &str, rules: usize) -> Presence {
+        Presence::build(&text.chars().collect::<Vec<_>>(), rules).expect("gate built")
+    }
+
+    #[test]
+    fn presence_gate_admits() {
+        // below the work threshold there is no gate at all
+        assert!(Presence::build(&"ab".chars().collect::<Vec<_>>(), 2).is_none());
+        let p = presence_of("abc\u{1F600}de", 1_000_000);
+        // the always-consumed first char must be present (BMP and astral)
+        assert!(p.admits(&['c']));
+        assert!(p.admits(&['\u{1F600}']));
+        assert!(!p.admits(&['x']));
+        // no information: always admitted
+        assert!(p.admits(&[]));
+    }
+
+    #[test]
+    fn presence_gate_tracks_rewrites() {
+        let mut p = presence_of("ab", 1_000_000);
+        assert!(!p.admits(&['x']));
+        // a rule's literal outputs join the set: a later rule on "x" can fire
+        p.feed(Some(&['x']));
+        assert!(p.admits(&['x']));
+        // an unknown output drops the gate for the rest of the run
+        p.feed(None);
+        assert!(!p.live);
+        assert!(p.admits(&['q']));
+    }
+
+    #[test]
+    fn chunked_scan_finds_every_position() {
+        let chars: Vec<char> = "abcdefghijklmnopqrstuvwxyz0123456789".chars().collect();
+        for (i, &c) in chars.iter().enumerate() {
+            assert_eq!(find_char(&chars, c), Some(i));
+            assert_eq!(find_char(&chars[i..], c), Some(0));
+        }
+        assert_eq!(find_char(&chars, 'Z'), None);
+        assert_eq!(find_char(&chars[30..], '5'), Some(1));
+        assert_eq!(find_char(&chars[35..], 'z'), None);
+    }
 }

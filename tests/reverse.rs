@@ -102,16 +102,24 @@ fn rababa_reverses_to_rababa_reverse_and_strips_harakat() {
     assert_eq!(reverse_run("rev-rababa", "قَطَر"), "قطر");
     assert_eq!(reverse_run("rev-rababa", "مُحَمَّد"), "محمد");
     assert_eq!(reverse_run("rev-rababa", "abc"), "abc");
-    // The forward direction still needs the Rababa diacritizer model:
-    // the map now builds, and the funcall fails cleanly at run.
+    // The forward direction runs the Rababa diacritizer: with its ONNX
+    // model provisioned (the shared Ruby cache — CI never downloads it)
+    // the map diacritizes; without it the funcall fails cleanly at run.
     let rt = Runtime::new(reverse_maps());
-    let err = rt
-        .transliterate("rev-rababa", "قطر")
-        .expect_err("rababa is Unsupported");
-    assert!(
-        matches!(err, interscript_rs::Error::Unsupported(ref m) if m.contains("rababa")),
-        "unexpected error: {err}"
-    );
+    if interscript_rs::imf::rababa::is_provisioned("200") {
+        assert_eq!(
+            rt.transliterate("rev-rababa", "قطر").expect("provisioned"),
+            "قِطْرَ"
+        );
+    } else {
+        let err = rt
+            .transliterate("rev-rababa", "قطر")
+            .expect_err("rababa is Unsupported without the model");
+        assert!(
+            matches!(err, interscript_rs::Error::Unsupported(ref m) if m.contains("rababa")),
+            "unexpected error: {err}"
+        );
+    }
 }
 
 #[test]
