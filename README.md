@@ -283,11 +283,16 @@ sha256-verified against `models.yaml` before use.
   priority field); reverse of `repeat` items in to-upcase/downcase
   subs and of boundary hoisting that consumes a whole from-group
   raise Unsupported where Ruby crashes (NoMethodError).
-- `rababa config:` needs the Rababa Arabic diacritizer (an external ML
-  model): the map builds and the forward funcall is a clean
-  `Unsupported` at run. The reversed document's `rababa_reverse`
-  (harakat stripping, `RababaAdapter.reverse`) is deterministic and
-  runs. `secryst` is not an ISC stage directive.
+- `rababa config: "200"` runs the Rababa Arabic diacritizer
+  (`imf::rababa`, a port of the `rababa` gem 0.1.1 — the encoder,
+  haraqat and reconcile tables, the fixed-shape `[batch_size, max_len]`
+  model, the `each_with_index.max` tie-break). The ONNX model is
+  provisioned the way the Ruby runtime provisions it (`RABABA_DATA`,
+  then the system share directories, as `model-<config>.onnx`) and is
+  verified against a pinned sha256 (the release carries no sidecar).
+  Without the `ml` feature it is a clean `Unsupported`. The reversed
+  document's `rababa_reverse` (harakat stripping) is deterministic.
+  `secryst` is not an ISC stage directive.
 - The `upcase` stage directive parses (the grammar accepts it) but is
   rejected at runtime — the Ruby runtime crashes on it too
   (`Stdlib::Functions` has no `upcase`).
