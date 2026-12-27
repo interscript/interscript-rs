@@ -1,0 +1,7 @@
+system "T:each-seq:1" {
+stage main {
+  sub "X" any(["a", "b", "c", "d"])
+  sub "Y" any(["d", "e", "f", "g"])
+  sub "Z" any(["g", "h", "i", "j"])
+}
+}

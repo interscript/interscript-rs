@@ -170,6 +170,29 @@ impl Runtime {
         execute_stage(&doc, stage, input, language)
     }
 
+    /// `Interscript.transliterate_each(map_id, string) { |out| ... }`.
+    pub fn transliterate_each(
+        &self,
+        map_id: &str,
+        input: &str,
+        f: &mut dyn FnMut(&str),
+    ) -> Result<()> {
+        self.transliterate_each_stage(map_id, "main", input, None, f)
+    }
+
+    /// `transliterate_each` on a named stage with a language selection.
+    pub fn transliterate_each_stage(
+        &self,
+        map_id: &str,
+        stage: &str,
+        input: &str,
+        language: Option<&str>,
+        f: &mut dyn FnMut(&str),
+    ) -> Result<()> {
+        let doc = self.load(map_id)?;
+        execute_stage_each_pub(&doc, stage, input, language, f)
+    }
+
     /// Run a document's embedded tests; returns (passed, failed, failures).
     /// Embedded tests run WITHOUT a language selection (§5.1 default).
     pub fn run_tests(&self, map_id: &str) -> Result<(usize, usize, Vec<String>)> {
@@ -221,7 +244,57 @@ fn execute_stage(
     // stage), so keys are unique per hop target and only genuine cycles
     // match.
     let mut stack = vec![format!("map.{}.stage.{}", doc.name, stage_name)];
-    execute_stage_guarded(doc, stage_name, input, language, &mut stack)
+    // One VM for the whole run, dependency stage runs included: the
+    // `transliterate_each` choice state is consumed in execution order
+    // across every stage (Ruby's single Fiber).
+    let mut vm = Vm::new();
+    execute_stage_guarded(doc, stage_name, input, language, &mut stack, &mut vm)
+}
+
+/// `Interscript.transliterate_each(map, string) { |out| ... }` parity:
+/// run the stage once recording every `any(...)` alternative met in the
+/// `to` sides (index 0 selected), yield that result, then re-run once
+/// per member of the cartesian product (`opts[0].product(*opts[1..])`:
+/// the first alternative varies slowest) and yield each. A map whose `to`
+/// sides offer no alternative yields the one result.
+pub fn execute_stage_each_pub(
+    doc: &Document,
+    stage_name: &str,
+    input: &str,
+    language: Option<&str>,
+    f: &mut dyn FnMut(&str),
+) -> Result<()> {
+    let mut stack = vec![format!("map.{}.stage.{}", doc.name, stage_name)];
+    let mut vm = Vm::new();
+    vm.begin_counting();
+    let first = execute_stage_guarded(doc, stage_name, input, language, &mut stack, &mut vm)?;
+    let counts = vm.take_counts();
+    f(&first);
+    if counts.is_empty() || counts.iter().any(|&n| n == 0) {
+        return Ok(());
+    }
+    let total = counts.iter().try_fold(1usize, |acc, &n| acc.checked_mul(n));
+    let Some(total) = total else {
+        return Err(Error::MapLogic(format!(
+            "transliterate_each: the alternatives of {} any() items overflow the enumeration",
+            counts.len()
+        )));
+    };
+    let mut idx = vec![0usize; counts.len()];
+    for _ in 1..total {
+        // odometer: the last choice varies fastest
+        for k in (0..idx.len()).rev() {
+            idx[k] += 1;
+            if idx[k] < counts[k] {
+                break;
+            }
+            idx[k] = 0;
+        }
+        vm.begin_selecting(&idx);
+        let out = execute_stage_guarded(doc, stage_name, input, language, &mut stack, &mut vm)?;
+        f(&out);
+    }
+    Ok(())
 }
 
 fn run_cycle_error(stack: &[String], entry: &str) -> Error {
@@ -236,6 +309,7 @@ fn execute_stage_guarded(
     input: &str,
     language: Option<&str>,
     stack: &mut Vec<String>,
+    vm: &mut Vm,
 ) -> Result<String> {
     // W3 §5.1: the selection is honored only if this document declares
     // it — an undeclared selection is like no selection, and every
@@ -252,7 +326,8 @@ fn execute_stage_guarded(
     }
     // The working string lives as chars in two reusable buffers; each
     // pass reads one and writes the other.
-    let mut vm = Vm::new();
+    // The VM (and its choice state) is the caller's: dependency stage
+    // runs share it.
     let mut cur: Vec<char> = input.chars().collect();
     let mut buf: Vec<char> = Vec::with_capacity(cur.len());
     for item in &stage.items {
@@ -268,7 +343,7 @@ fn execute_stage_guarded(
         match item {
             StageItem::Parallel(rules) => {
                 buf.clear();
-                parallel_pass(doc, rules, &cur, &mut buf, language, &mut vm)?;
+                parallel_pass(doc, rules, &cur, &mut buf, language, vm)?;
                 std::mem::swap(&mut cur, &mut buf);
             }
             StageItem::Sequential(rules) => {
@@ -283,7 +358,7 @@ fn execute_stage_guarded(
                         continue;
                     }
                     buf.clear();
-                    sub_pass(&compiled, &cur, &mut buf, &mut vm)?;
+                    sub_pass(&compiled, &cur, &mut buf, vm)?;
                     std::mem::swap(&mut cur, &mut buf);
                 }
             }
@@ -306,7 +381,7 @@ fn execute_stage_guarded(
                     // W3 §5.3: the selection threads into dependency
                     // stage runs (each document's own declaration
                     // gates its guards).
-                    let r = execute_stage_guarded(dep_doc, stage, &chars_to_string(&cur), language, stack);
+                    let r = execute_stage_guarded(dep_doc, stage, &chars_to_string(&cur), language, stack, vm);
                     stack.pop();
                     cur = r?.chars().collect();
                 }
@@ -316,7 +391,7 @@ fn execute_stage_guarded(
                         return Err(run_cycle_error(stack, &entry));
                     }
                     stack.push(entry);
-                    let r = execute_stage_guarded(doc, stage, &chars_to_string(&cur), language, stack);
+                    let r = execute_stage_guarded(doc, stage, &chars_to_string(&cur), language, stack, vm);
                     stack.pop();
                     cur = r?.chars().collect();
                 }
@@ -355,9 +430,20 @@ fn parallel_pass(
     vm: &mut Vm,
 ) -> Result<()> {
     let plan = doc.parallel_plan(rules, language)?;
+    // The trie carries first-alternative strings only: an enumerating
+    // run takes the ordered path so every `any` is a choice point.
     if let Some(trie) = &plan.tree {
-        program::tree_scan(trie, chars, out);
-        return Ok(());
+        if !(vm.is_enumerating() && plan.tree_has_alts) {
+            program::tree_scan(trie, chars, out);
+            return Ok(());
+        }
+    }
+    // Every rule's replacement is built once per pass, up front, in
+    // Ruby's build order — a rule's gsub replacement string is the same
+    // at every match of the pass.
+    vm.reset_pass();
+    for rule in &plan.pass_rules {
+        vm.materialize(rule);
     }
     let len = chars.len();
     let mut copied = 0usize; // chars[..copied] are already emitted
@@ -408,6 +494,10 @@ fn second_allows(rs: &[(char, char)], c: Option<char>) -> bool {
 
 /// Sequential gsub pass for one compiled sub rule.
 fn sub_pass(rule: &CompiledRule, chars: &[char], out: &mut Vec<char>, vm: &mut Vm) -> Result<()> {
+    // the replacement string is built once per pass (one choice point
+    // per `any`, wherever in the pass the rule matches)
+    vm.reset_pass();
+    vm.materialize(rule);
     let len = chars.len();
     let mut copied = 0usize; // chars[..copied] are already emitted
     let mut pos = 0usize;

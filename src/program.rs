@@ -109,6 +109,20 @@ enum Replacement {
     Strip,
     Swapcase,
     Segs(Vec<RepSeg>),
+    /// A `to` side carrying `any(...)` alternatives: the raw string is
+    /// rendered per pass with the current choice selection, then decoded
+    /// like a `Segs` build (`Interscript.transliterate_each` parity).
+    Tree(Vec<TreeToken>),
+}
+
+/// One node of a `to` side that carries alternatives: a raw chunk of the
+/// gsub replacement string, or an `any(...)` whose alternatives are
+/// themselves token sequences (`Any#nth_string` recurses into the chosen
+/// alternative).
+#[derive(Debug, Clone)]
+enum TreeToken {
+    Raw(String),
+    Alt(Vec<Vec<TreeToken>>),
 }
 
 #[derive(Debug, Clone)]
@@ -194,6 +208,13 @@ pub(crate) struct CompiledRule {
 }
 
 impl CompiledRule {
+    /// Whether the `to` side carries `any(...)` alternatives (the
+    /// tree path holds collapsed strings only, so such a group falls to
+    /// the ordered plan when enumerating).
+    pub(crate) fn has_alternatives(&self) -> bool {
+        matches!(self.replacement.as_ref(), Ok(Replacement::Tree(_)))
+    }
+
     /// W3 rule-level applicability (`Sub#guard_applies`).
     pub(crate) fn guard_applies(&self, language: Option<&str>) -> bool {
         self.when.is_empty()
@@ -518,11 +539,88 @@ fn compile_replacement(to: &SubTo, doc: &Document) -> Result<Replacement> {
         SubTo::Strip => Replacement::Strip,
         SubTo::Swapcase => Replacement::Swapcase,
         SubTo::Item(item) => {
-            let collapsed = item.first_string();
-            let built = build_replacement(&collapsed, doc, 0)?;
-            Replacement::Segs(decode_segments(&built))
+            let tree = build_replacement_tree(item, doc, 0)?;
+            if tree.iter().any(|t| matches!(t, TreeToken::Alt(_))) {
+                Replacement::Tree(tree)
+            } else {
+                // no alternatives: the concatenation is exactly the
+                // collapsed build, decoded once
+                let built: String = tree
+                    .into_iter()
+                    .map(|t| match t {
+                        TreeToken::Raw(s) => s,
+                        TreeToken::Alt(_) => unreachable!(),
+                    })
+                    .collect();
+                Replacement::Segs(decode_segments(&built))
+            }
         }
     })
+}
+
+/// `build_item(to, :str)` with the alternatives kept: `Any#nth_string`
+/// recursion points (Any, Group/Concat, Capture, Repeat/Maybe/Some)
+/// become `Alt`/sequence nodes; everything else is the plain string build
+/// (`first_string` — aliases, primitives, capture refs, ranges' first
+/// char... except that a bare range enumerates its chars like Ruby's
+/// `any("a".."z")` does).
+fn build_replacement_tree(item: &Item, doc: &Document, depth: usize) -> Result<Vec<TreeToken>> {
+    if depth > MAX_ALIAS_DEPTH {
+        return Err(Error::MapLogic("alias expansion too deep".into()));
+    }
+    match item {
+        Item::Set(entries) => {
+            // `Any#nth_string`: the empty set has no alternative to pick
+            // (first_string of an empty any is the empty string)
+            if entries.is_empty() {
+                return Ok(vec![TreeToken::Raw(String::new())]);
+            }
+            let mut alts = Vec::with_capacity(entries.len());
+            for e in entries {
+                alts.push(build_replacement_tree(e, doc, depth + 1)?);
+            }
+            Ok(vec![TreeToken::Alt(alts)])
+        }
+        Item::Range(lo, hi) => {
+            // any("a".."z"): `data` is the range mapped to its chars
+            let mut alts = Vec::new();
+            for u in *lo as u32..=*hi as u32 {
+                if let Some(c) = char::from_u32(u) {
+                    alts.push(vec![TreeToken::Raw(c.to_string())]);
+                }
+            }
+            Ok(vec![TreeToken::Alt(alts)])
+        }
+        Item::Concat(parts) => {
+            let mut out = Vec::new();
+            for p in parts {
+                out.extend(build_replacement_tree(p, doc, depth)?);
+            }
+            Ok(out)
+        }
+        Item::CaptureGroup { inner, .. } => build_replacement_tree(inner, doc, depth + 1),
+        // Repeat/Maybe/Some#nth_string is data.nth_string — the suffix
+        // never reaches a `to` string
+        Item::Maybe(inner) | Item::Some(inner) => build_replacement_tree(inner, doc, depth + 1),
+        other => Ok(vec![TreeToken::Raw(build_replacement(other, doc, depth)?)]),
+    }
+}
+
+/// Render a replacement tree with the current choice selection into the
+/// raw gsub replacement string.
+fn render_tree(tokens: &[TreeToken], choices: &mut Choices, out: &mut String) {
+    for t in tokens {
+        match t {
+            TreeToken::Raw(s) => out.push_str(s),
+            TreeToken::Alt(alts) if alts.is_empty() => {}
+            TreeToken::Alt(alts) => {
+                let idx = choices.pick(alts.len());
+                if let Some(alt) = alts.get(idx) {
+                    render_tree(alt, choices, out);
+                }
+            }
+        }
+    }
 }
 
 /// build_item(to, :str) — the replacement-string build with the Ruby
@@ -841,6 +939,45 @@ pub(crate) struct Vm {
     scratch: Vec<usize>,
     frames: Vec<Frame>,
     undo: Vec<(usize, Option<(usize, usize)>)>,
+    /// `transliterate_each` state: off (the first alternative, as
+    /// always), counting the alternatives met per pass, or applying a
+    /// selection vector.
+    pub(crate) choices: Choices,
+    /// Per-pass rendered replacements for the rules whose `to` carries
+    /// alternatives (the replacement is built once per rule per pass, as
+    /// Ruby's gsub replacement string is).
+    materialized: Vec<(*const CompiledRule, Vec<RepSeg>)>,
+}
+
+/// The `Any#nth_string` selection state (`$select_nth_string` + the
+/// Fiber-driven `choices` in Ruby's `Interpreter#call(each: true)`).
+#[derive(Debug, Clone)]
+pub(crate) enum Choices {
+    Off,
+    /// The first run: record how many alternatives each `any` offers
+    /// (index 0 selected everywhere).
+    Counting(Vec<usize>),
+    /// A later run: the cartesian-product member to apply, consumed in
+    /// execution order.
+    Selecting { sel: Vec<usize>, cursor: usize },
+}
+
+impl Choices {
+    #[inline]
+    fn pick(&mut self, n: usize) -> usize {
+        match self {
+            Choices::Off => 0,
+            Choices::Counting(counts) => {
+                counts.push(n);
+                0
+            }
+            Choices::Selecting { sel, cursor } => {
+                let i = sel.get(*cursor).copied().unwrap_or(0);
+                *cursor += 1;
+                i.min(n.saturating_sub(1))
+            }
+        }
+    }
 }
 
 impl Vm {
@@ -850,7 +987,61 @@ impl Vm {
             scratch: Vec::new(),
             frames: Vec::new(),
             undo: Vec::new(),
+            choices: Choices::Off,
+            materialized: Vec::new(),
         }
+    }
+
+    /// `transliterate_each`: start the counting run.
+    pub(crate) fn begin_counting(&mut self) {
+        self.choices = Choices::Counting(Vec::new());
+    }
+
+    /// The counts recorded by the counting run.
+    pub(crate) fn take_counts(&mut self) -> Vec<usize> {
+        match std::mem::replace(&mut self.choices, Choices::Off) {
+            Choices::Counting(counts) => counts,
+            _ => Vec::new(),
+        }
+    }
+
+    /// `transliterate_each`: apply one member of the product.
+    pub(crate) fn begin_selecting(&mut self, sel: &[usize]) {
+        self.choices = Choices::Selecting {
+            sel: sel.to_vec(),
+            cursor: 0,
+        };
+    }
+
+    pub(crate) fn is_enumerating(&self) -> bool {
+        !matches!(self.choices, Choices::Off)
+    }
+
+    /// Render the rule's replacement for this pass (a no-op unless the
+    /// `to` side carries alternatives). A build error is left to `emit`,
+    /// which raises it only once a match is found — as the interpreter
+    /// does.
+    pub(crate) fn materialize(&mut self, rule: &CompiledRule) {
+        if let Ok(Replacement::Tree(tokens)) = rule.replacement.as_ref() {
+            let mut raw = String::new();
+            render_tree(tokens, &mut self.choices, &mut raw);
+            let segs = decode_segments(&raw);
+            self.materialized.push((rule as *const CompiledRule, segs));
+        }
+    }
+
+    /// Drop the previous pass's rendered replacements.
+    pub(crate) fn reset_pass(&mut self) {
+        self.materialized.clear();
+    }
+
+    fn materialized_segs(&self, rule: &CompiledRule) -> Option<&[RepSeg]> {
+        let key = rule as *const CompiledRule;
+        self.materialized
+            .iter()
+            .rev()
+            .find(|(k, _)| *k == key)
+            .map(|(_, segs)| segs.as_slice())
     }
 
     /// `Matcher#match_rule`: match `rule` at `pos`; `Some(end)` on a
@@ -895,20 +1086,46 @@ impl Vm {
                 out.extend(swapcase(s).chars());
             }
             Replacement::Segs(segs) => {
-                for seg in segs {
-                    match seg {
-                        RepSeg::Lit(s) => out.extend(s.chars()),
-                        RepSeg::Group(n) => {
-                            if let Some(Some((gs, ge))) = self.groups.get(*n) {
-                                out.extend(&chars[*gs..*ge]);
-                            }
-                        }
-                        RepSeg::Whole => out.extend(&chars[pos..end]),
-                    }
-                }
+                Self::emit_segs(self.groups.as_slice(), segs, chars, pos, end, out)
             }
+            Replacement::Tree(_) => match self.materialized_segs(rule) {
+                Some(segs) => Self::emit_segs(self.groups.as_slice(), segs, chars, pos, end, out),
+                None => {
+                    // not materialized for this pass (enumeration off and
+                    // the rule reached emit through a path that did not
+                    // render it): the first alternative, as `first_string`
+                    let mut raw = String::new();
+                    let mut choices = Choices::Off;
+                    if let Ok(Replacement::Tree(tokens)) = rule.replacement.as_ref() {
+                        render_tree(tokens, &mut choices, &mut raw);
+                    }
+                    let segs = decode_segments(&raw);
+                    Self::emit_segs(self.groups.as_slice(), &segs, chars, pos, end, out);
+                }
+            },
         }
         Ok(())
+    }
+
+    fn emit_segs(
+        groups: &[Option<(usize, usize)>],
+        segs: &[RepSeg],
+        chars: &[char],
+        pos: usize,
+        end: usize,
+        out: &mut Vec<char>,
+    ) {
+        for seg in segs {
+            match seg {
+                RepSeg::Lit(s) => out.extend(s.chars()),
+                RepSeg::Group(n) => {
+                    if let Some(Some((gs, ge))) = groups.get(*n) {
+                        out.extend(&chars[*gs..*ge]);
+                    }
+                }
+                RepSeg::Whole => out.extend(&chars[pos..end]),
+            }
+        }
     }
 
     /// Run `insts` from `pc` at `pos` until `Match` (checking the
@@ -1081,6 +1298,14 @@ pub(crate) struct ParallelPlan {
     /// The `parallel_replace_tree` path when every rule is
     /// constraint-free and builds to plain strings.
     pub(crate) tree: Option<Trie>,
+    /// The tree holds first-alternative strings only: when a rule's `to`
+    /// carries `any(...)` alternatives, an enumerating run takes the
+    /// ordered path instead.
+    pub(crate) tree_has_alts: bool,
+    /// The rules whose replacements are rendered per pass, in the order
+    /// Ruby builds them: the group's own order under the tree path,
+    /// `deterministic_sort_by_max_length` order otherwise.
+    pub(crate) pass_rules: Vec<Rc<CompiledRule>>,
     /// The megaregexp path: `deterministic_sort_by_max_length` order
     /// over the applicable rules.
     order: Vec<Rc<CompiledRule>>,
@@ -1177,8 +1402,18 @@ pub(crate) fn build_plan(doc: &Document, rules: &[Sub], language: Option<&str>) 
     }
 
     let subs: Vec<&Sub> = applicable.iter().map(|(s, _)| *s).collect();
-    if let Some(tree) = build_tree(&subs, doc)? {
-        return Ok(ParallelPlan { tree: Some(tree), order: Vec::new(), any: Vec::new(), by_char: Vec::new() });
+    let mut tree = build_tree(&subs, doc)?;
+    let tree_has_alts = tree.is_some() && applicable.iter().any(|(_, c)| c.has_alternatives());
+    if tree.is_some() && !tree_has_alts {
+        let pass_rules: Vec<Rc<CompiledRule>> = applicable.iter().map(|(_, c)| c.clone()).collect();
+        return Ok(ParallelPlan {
+            tree: tree.take(),
+            tree_has_alts: false,
+            pass_rules,
+            order: Vec::new(),
+            any: Vec::new(),
+            by_char: Vec::new(),
+        });
     }
 
     // deterministic_sort_by_max_length: -max_length * 100000 + idx.
@@ -1211,7 +1446,22 @@ pub(crate) fn build_plan(doc: &Document, rules: &[Sub], language: Option<&str>) 
         }
     }
     by_char.sort();
-    Ok(ParallelPlan { tree: None, order, any, by_char })
+    // Ruby builds the group's replacements in its own order under the
+    // tree path (`parallel_replace_compile_tree`), in the sorted order
+    // under the megaregexp fallback.
+    let pass_rules: Vec<Rc<CompiledRule>> = if tree_has_alts {
+        applicable.iter().map(|(_, c)| c.clone()).collect()
+    } else {
+        order.clone()
+    };
+    Ok(ParallelPlan {
+        tree,
+        tree_has_alts,
+        pass_rules,
+        order,
+        any,
+        by_char,
+    })
 }
 
 /// `parallel_replace_tree` scan: greedy longest match at each position

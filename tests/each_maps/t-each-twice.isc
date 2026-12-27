@@ -1,0 +1,5 @@
+system "T:each-twice:1" {
+stage main {
+  sub "X" any(["a", "b"])
+}
+}

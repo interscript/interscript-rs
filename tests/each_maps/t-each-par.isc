@@ -1,0 +1,8 @@
+system "T:each-par:1" {
+stage main {
+  parallel {
+    sub "X" any(["a", "b"])
+    sub "Y" any(["c", "d"])
+  }
+}
+}

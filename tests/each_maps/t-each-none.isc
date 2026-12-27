@@ -1,0 +1,6 @@
+system "T:each-none:1" {
+stage main {
+  sub "X" "a"
+  sub "Y" "b"
+}
+}
