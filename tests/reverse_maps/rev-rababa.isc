@@ -1,0 +1,17 @@
+system "rev:rababa" {
+stage main {
+  rababa config: "200"
+}
+# Ruby ground truth (interscript-ruby origin/main, 2026-12-27):
+# doc = Interscript::Interpreter.parse_isc(".../var-ara-Arab-Arab-rababa.isc")
+# rdoc = doc.reverse   # Funcall#reverse: rababa -> rababa_reverse
+# Interpreter.call(rdoc).call("قِطْرَ") => "قطر"
+# The reversed direction is RababaAdapter.reverse — strips the harakat,
+# no model needed. The forward direction needs the Rababa ML model.
+tests {
+  "قِطْرَ" -> "قطر"
+  "قَطَر" -> "قطر"
+  "abc" -> "abc"
+  "مُحَمَّد" -> "محمد"
+}
+}

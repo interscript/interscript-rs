@@ -176,6 +176,14 @@ pub enum FuncallName {
     Unseparate,
     Compose,
     Decompose,
+    /// `rababa config: "key"` — the Rababa Arabic diacritizer (external
+    /// ML model). rs carries no Rababa engine; apply is a clean
+    /// Unsupported, but the name parses so the map builds.
+    Rababa,
+    /// The inverse of `rababa` (Ruby `reverse_function`), carried by
+    /// the reversed document: strips the harakat
+    /// (RababaAdapter.reverse). Deterministic — no model.
+    RababaReverse,
 }
 
 impl FuncallName {
@@ -192,6 +200,8 @@ impl FuncallName {
             FuncallName::Unseparate => "unseparate",
             FuncallName::Compose => "compose",
             FuncallName::Decompose => "decompose",
+            FuncallName::Rababa => "rababa",
+            FuncallName::RababaReverse => "rababa_reverse",
         }
     }
 
@@ -207,6 +217,8 @@ impl FuncallName {
             "unseparate" => FuncallName::Unseparate,
             "compose" => FuncallName::Compose,
             "decompose" => FuncallName::Decompose,
+            "rababa" => FuncallName::Rababa,
+            "rababa_reverse" => FuncallName::RababaReverse,
             _ => return None,
         })
     }
@@ -225,6 +237,8 @@ impl FuncallName {
             FuncallName::Decompose => FuncallName::Compose,
             FuncallName::Separate => FuncallName::Unseparate,
             FuncallName::Unseparate => FuncallName::Separate,
+            FuncallName::Rababa => FuncallName::RababaReverse,
+            FuncallName::RababaReverse => FuncallName::Rababa,
             FuncallName::Upcase => return None,
             FuncallName::Reverse | FuncallName::Strip | FuncallName::Swapcase => return None,
         })
@@ -267,8 +281,36 @@ impl FuncallName {
             // Ruby String#unicode_normalize(:nfc / :nfd)
             FuncallName::Compose => Ok(s.nfc().collect()),
             FuncallName::Decompose => Ok(s.nfd().collect()),
+            // Ruby RababaAdapter.reverse: drop the harakat marks, no
+            // model needed — this is what the reversed rababa map runs.
+            FuncallName::RababaReverse => Ok(s.chars().filter(|c| !is_harakat(*c)).collect()),
+            // The forward direction needs the Rababa diacritizer model
+            // (an external ML engine); clean Unsupported at run.
+            FuncallName::Rababa => Err(Error::Unsupported(
+                "funcall \"rababa\" needs the Rababa Arabic diacritizer model \
+                 (external ML engine; rs carries no Rababa engine) — run the map \
+                 with interscript-ts or pre-diacritize the text"
+                    .to_string(),
+            )),
         }
     }
+}
+
+/// The harakat the reversed `rababa` map strips, exactly as
+/// `RababaAdapter.reverse` (`/[ًٌٍَُِّْ]/`): fatha, fathatan, damma,
+/// dammatan, kasra, kasratan, sukun, shadda.
+pub fn is_harakat(c: char) -> bool {
+    matches!(
+        c,
+        '\u{064E}'
+            | '\u{064B}'
+            | '\u{064F}'
+            | '\u{064C}'
+            | '\u{0650}'
+            | '\u{064D}'
+            | '\u{0652}'
+            | '\u{0651}'
+    )
 }
 
 /// Ruby `String#strip`'s whitespace definition: null, horizontal tab,

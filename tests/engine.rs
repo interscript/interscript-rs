@@ -358,8 +358,8 @@ fn engine_replays_the_frozen_golden_rows() {
     let bundle = locate::collect_bundle(&load_path, &[]).expect("corpus bundle");
     let mut engine = Engine::new();
     let report = engine.load_bundle(&bundle);
-    // The corpus carries maps no runtime can build (rababa/secryst
-    // funcalls): they are reported, and must not take the rest down.
+    // A corpus map that cannot build would be reported here and must
+    // not take the rest down.
     for (name, error) in &report.failed {
         eprintln!("engine: corpus map did not build: {name}: {error}");
     }

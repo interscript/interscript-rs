@@ -318,12 +318,11 @@ impl Engine {
     /// per name, exactly like `Runtime`'s cache).
     ///
     /// PER-MAP TOLERANT, AND IT REPORTS: a bundle is a set of maps a host
-    /// fetched, not a transaction. One map that cannot build (the corpus
-    /// carries `var-ara-Arab-Arab-rababa`, a clean `Unsupported` in every
-    /// runtime) must not take 464 usable maps down with it — and a map
-    /// that depends on the broken one is failed with an error naming the
-    /// dependency, not a bare "not found". A caller that needs
-    /// all-or-nothing asserts [`LoadReport::is_ok`].
+    /// fetched, not a transaction. One map that cannot build (a parse
+    /// error, an unimplemented construct) must not take 464 usable maps
+    /// down with it — and a map that depends on the broken one is failed
+    /// with an error naming the dependency, not a bare "not found". A
+    /// caller that needs all-or-nothing asserts [`LoadReport::is_ok`].
     pub fn load_bundle(&mut self, bundle: &Bundle) -> LoadReport {
         let mut report = LoadReport::default();
         // Pass 1: parse every source once. A parse failure fails that map

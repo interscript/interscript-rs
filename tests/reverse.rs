@@ -94,6 +94,27 @@ fn funcalls_invert_through_the_reverse_function_map() {
 }
 
 #[test]
+fn rababa_reverses_to_rababa_reverse_and_strips_harakat() {
+    // Ruby: reverse_function[:rababa] = :rababa_reverse, whose body is
+    // `output.gsub(/[ًٌٍَُِّْ]/, "")` — deterministic, no model.
+    // Ground truth from interscript-ruby on the corpus map.
+    assert_eq!(reverse_run("rev-rababa", "قِطْرَ"), "قطر");
+    assert_eq!(reverse_run("rev-rababa", "قَطَر"), "قطر");
+    assert_eq!(reverse_run("rev-rababa", "مُحَمَّد"), "محمد");
+    assert_eq!(reverse_run("rev-rababa", "abc"), "abc");
+    // The forward direction still needs the Rababa diacritizer model:
+    // the map now builds, and the funcall fails cleanly at run.
+    let rt = Runtime::new(reverse_maps());
+    let err = rt
+        .transliterate("rev-rababa", "قطر")
+        .expect_err("rababa is Unsupported");
+    assert!(
+        matches!(err, interscript_rs::Error::Unsupported(ref m) if m.contains("rababa")),
+        "unexpected error: {err}"
+    );
+}
+
+#[test]
 fn dependency_documents_reverse_with_the_parent() {
     // dep main: n->p, e->f. forward parent: m->n then run dep.
     // reversed parent: run reversed-dep (p->n, f->e) then n->m.
