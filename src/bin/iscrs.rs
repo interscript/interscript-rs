@@ -45,6 +45,9 @@ fn usage() -> String {
   transliterate <map_id> <string> [--stage NAME] [--language LANG]
   reverse <map_id> <string> [--stage NAME] [--language LANG]
                                           # run the reversed document
+  each <map_id> <string> [--stage NAME] [--language LANG]
+                                          # transliterate_each: one line per
+                                          # combination of the to-side any() alternatives
   detect <source> <destination> [--pattern GLOB] [--multiple]
                                           # rank maps by Levenshtein distance
                                           # (Interscript.detect); --multiple
@@ -195,6 +198,21 @@ fn run(args: &[String]) -> Result<(), CliError> {
                 language.as_deref(),
             )?;
             println!("{out}");
+        }
+        "each" => {
+            if rest.len() != 2 {
+                return Err(CliError::Usage("usage: each <map_id> <string>".into()));
+            }
+            let rt = Runtime::new(load_path);
+            rt.transliterate_each_stage(
+                &rest[0],
+                &stage,
+                &rest[1],
+                language.as_deref(),
+                &mut |out| {
+                    println!("{out}");
+                },
+            )?;
         }
         "detect" => {
             if rest.len() != 2 {

@@ -98,6 +98,10 @@ suite runs under `iscrs grammar-test` and in `cargo test`.
 ```
 iscrs transliterate <map_id> <string> [--stage NAME] [--language LANG]
                                                        # Interscript.transliterate parity
+iscrs each <map_id> <string> [--stage NAME] [--language LANG]
+                                                       # Interscript.transliterate_each parity:
+                                                       # one line per member of the any(..)
+                                                       # product (first rule varies slowest)
 iscrs reverse <map_id> <string> [--stage NAME]         # run the reversed document (Document#reverse)
 iscrs detect <source> <destination> [--pattern GLOB] [--multiple]
                                                        # Interscript.detect: rank maps by

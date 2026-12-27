@@ -492,6 +492,25 @@ impl Engine {
         crate::interpreter::execute_stage_pub(&doc, stage, input, language)
     }
 
+    /// `Interscript.transliterate_each(map, string) { |out| ... }` —
+    /// stage `main`, no language selection.
+    pub fn transliterate_each(&self, name: &str, input: &str, f: &mut dyn FnMut(&str)) -> Result<()> {
+        self.transliterate_each_stage(name, "main", input, None, f)
+    }
+
+    /// `transliterate_each` on a named stage with a language selection.
+    pub fn transliterate_each_stage(
+        &self,
+        name: &str,
+        stage: &str,
+        input: &str,
+        language: Option<&str>,
+        f: &mut dyn FnMut(&str),
+    ) -> Result<()> {
+        let doc = self.resolve(name)?;
+        crate::interpreter::execute_stage_each_pub(&doc, stage, input, language, f)
+    }
+
     /// Run a loaded map's embedded tests (no language selection — the
     /// §5.1 default). Returns (passed, failed, failures).
     pub fn run_tests(&self, name: &str) -> Result<TestReport> {
