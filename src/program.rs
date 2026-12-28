@@ -61,6 +61,14 @@ pub(crate) enum Inst {
     Chars { start: u32, len: u32 },
     /// Character-class primitive (word, digit, any_character, ...).
     Class(Prim),
+    /// A character class as an explicit inclusive-range list (a set of
+    /// single-char alternatives collapsed at compile time — `any("…")`
+    /// over a long string is one instruction, not a thousand Splits):
+    /// the ranges live in the rule's `sets` arena.
+    CharSet {
+        start: u32,
+        len: u32,
+    },
     /// Inclusive codepoint range.
     Range(char, char),
     /// Zero-width assertion (boundary, non_boundary, line_start/end).
@@ -187,6 +195,8 @@ pub(crate) struct CompiledRule {
     insts: Vec<Inst>,
     /// Literal char runs (`Inst::Chars` slices), one arena per rule.
     runs: Vec<char>,
+    /// Range-list arena for `Inst::CharSet` (one per rule).
+    sets: Vec<(char, char)>,
     /// The sticky errors `Inst::Err` indexes.
     errors: Vec<Error>,
     /// Capture slots (group_count + 1).
@@ -237,6 +247,7 @@ struct Compiler<'a> {
     doc: &'a Document,
     insts: Vec<Inst>,
     runs: Vec<char>,
+    sets: Vec<(char, char)>,
     errors: Vec<Error>,
     scratch: u32,
     /// Lookaround sub-programs waiting to be appended after `Match`:
@@ -253,6 +264,7 @@ pub(crate) fn compile_rule(rule: &Sub, doc: &Document) -> CompiledRule {
         doc,
         insts: Vec::new(),
         runs: Vec::new(),
+        sets: Vec::new(),
         errors: Vec::new(),
         scratch: 0,
         pending: Vec::new(),
@@ -281,14 +293,15 @@ pub(crate) fn compile_rule(rule: &Sub, doc: &Document) -> CompiledRule {
         i += 1;
     }
 
-    let first = first_chars(&c.insts, &c.runs);
-    let second = second_chars(&c.insts, &c.runs);
+    let first = first_chars(&c.insts, &c.runs, &c.sets);
+    let second = second_chars(&c.insts, &c.runs, &c.sets);
     let replacement = compile_replacement(&rule.to, doc).map_err(Box::new);
     let outputs = output_chars(replacement.as_ref());
     let required = required_chars(&c.insts, &c.runs);
     CompiledRule {
         errors: c.errors,
         runs: c.runs,
+        sets: c.sets,
         slots: (rule.group_count + 1) as u32,
         scratch: c.scratch,
         max_length: rule.max_length(),
@@ -327,6 +340,46 @@ impl<'a> Compiler<'a> {
         let s = self.scratch;
         self.scratch += 1;
         s
+    }
+
+    /// The inclusive ranges a `Set` matches when every member is a
+    /// single-char consumer (a literal char, a range, a class
+    /// primitive, a nested set, an alias to one of those): `None` when
+    /// any member could capture, consume more than one char, match zero
+    /// width or is not statically a char matcher — the ordered Split
+    /// chain then stays.
+    fn char_set_ranges(&self, entries: &[Item], depth: usize) -> Option<Vec<(char, char)>> {
+        if depth > MAX_ALIAS_DEPTH {
+            return None;
+        }
+        let mut rs = Vec::new();
+        for e in entries {
+            match e {
+                Item::Str(s) => {
+                    let mut it = s.chars();
+                    let c = it.next()?;
+                    if it.next().is_some() {
+                        return None;
+                    }
+                    rs.push((c, c));
+                }
+                Item::Range(lo, hi) => rs.push((*lo, *hi)),
+                Item::Prim(p) => {
+                    let r = prim_ranges(*p);
+                    if r.is_empty() {
+                        return None;
+                    }
+                    rs.extend(r);
+                }
+                Item::Set(inner) => rs.extend(self.char_set_ranges(inner, depth + 1)?),
+                Item::Alias { map, name } => {
+                    let resolved = self.resolve(map.as_deref(), name).ok()?;
+                    rs.extend(self.char_set_ranges(std::slice::from_ref(&resolved), depth + 1)?);
+                }
+                _ => return None,
+            }
+        }
+        Some(normalize_ranges(rs))
     }
 
     /// `Matcher#match_item` as code: the same case analysis, the same
@@ -411,6 +464,22 @@ impl<'a> Compiler<'a> {
             }
             Item::Range(lo, hi) => self.insts.push(Inst::Range(*lo, *hi)),
             Item::Set(entries) => {
+                // A set whose members are all single-char consumers
+                // (literals, ranges, class primitives, nested sets)
+                // collapses to one range-set instruction: `any("…")`
+                // over the 70k-char `unicode_hangul` alias is ONE
+                // instruction instead of a 70k-entry Split chain (whose
+                // per-consumer analysis walks went quadratic, and whose
+                // VM backtracking was combinatorial).
+                if let Some(rs) = self.char_set_ranges(entries, depth + 1) {
+                    let start = self.sets.len() as u32;
+                    self.sets.extend(rs.iter().copied());
+                    self.insts.push(Inst::CharSet {
+                        start,
+                        len: rs.len() as u32,
+                    });
+                    return;
+                }
                 // Ordered choice: Split(e1, n1); e1: <e1>; Jmp end;
                 // n1: Split(e2, n2); ... nN: Fail; end:
                 let mut jumps = Vec::with_capacity(entries.len());
@@ -742,7 +811,7 @@ struct ZwWalk {
     opaque: bool,
 }
 
-fn zw_walk(insts: &[Inst], runs: &[char], starts: &[(u32, u8)]) -> ZwWalk {
+fn zw_walk(insts: &[Inst], runs: &[char], sets: &[(char, char)], starts: &[(u32, u8)]) -> ZwWalk {
     const LS: u8 = 1;
     const LE: u8 = 2;
     let mut w = ZwWalk {
@@ -774,6 +843,11 @@ fn zw_walk(insts: &[Inst], runs: &[char], starts: &[(u32, u8)]) -> ZwWalk {
             }
             Inst::Range(lo, hi) => {
                 w.ranges.push((*lo, *hi));
+                w.consumers.push(pc);
+            }
+            Inst::CharSet { start, len } => {
+                w.ranges
+                    .extend_from_slice(&sets[*start as usize..(*start + *len) as usize]);
                 w.consumers.push(pc);
             }
             Inst::Class(p) => {
@@ -823,8 +897,8 @@ fn zw_walk(insts: &[Inst], runs: &[char], starts: &[(u32, u8)]) -> ZwWalk {
 /// `Err` reached first makes the rule unprefilterable — except a `Match`
 /// reachable only after a `line_start`/`line_end` assertion, which is a
 /// candidate filter of its own (the anchor variants).
-fn first_chars(insts: &[Inst], runs: &[char]) -> FirstChars {
-    let w = zw_walk(insts, runs, &[(0, 0)]);
+fn first_chars(insts: &[Inst], runs: &[char], sets: &[(char, char)]) -> FirstChars {
+    let w = zw_walk(insts, runs, sets, &[(0, 0)]);
     if w.opaque {
         return FirstChars::Any;
     }
@@ -847,8 +921,8 @@ fn first_chars(insts: &[Inst], runs: &[char]) -> FirstChars {
 /// when every path to a match consumes a second char. `None` when a match
 /// can end after the first char, a `Ref`/`Err` is reachable after it, or
 /// the rule is already unprefilterable at the first char.
-fn second_chars(insts: &[Inst], runs: &[char]) -> Option<FirstChars> {
-    let w0 = zw_walk(insts, runs, &[(0, 0)]);
+fn second_chars(insts: &[Inst], runs: &[char], sets: &[(char, char)]) -> Option<FirstChars> {
+    let w0 = zw_walk(insts, runs, sets, &[(0, 0)]);
     if w0.opaque || w0.match_paths > 0 || w0.consumers.is_empty() {
         return None;
     }
@@ -863,7 +937,7 @@ fn second_chars(insts: &[Inst], runs: &[char]) -> Option<FirstChars> {
             _ => {
                 // after consuming the first char, the continuation must
                 // consume a second one (no empty match, no opaque step)
-                let w = zw_walk(insts, runs, &[(pc + 1, 0)]);
+                let w = zw_walk(insts, runs, sets, &[(pc + 1, 0)]);
                 if w.opaque || w.match_paths > 0 {
                     return None;
                 }
@@ -1237,6 +1311,19 @@ impl Vm {
                 }
                 Inst::Class(p) => {
                     if pos < len && p.matches_char(chars[pos]) == Some(true) {
+                        pos += 1;
+                        true
+                    } else {
+                        false
+                    }
+                }
+                Inst::CharSet { start, len: n } => {
+                    let rs = &rule.sets[*start as usize..*start as usize + *n as usize];
+                    if pos < len
+                        && rs
+                            .iter()
+                            .any(|&(lo, hi)| lo <= chars[pos] && chars[pos] <= hi)
+                    {
                         pos += 1;
                         true
                     } else {
@@ -2068,6 +2155,50 @@ mod tests {
             str_item("x"),
         );
         assert!(matches!(&r.first, FirstChars::Ranges(rs) if rs.as_ref() == [('k', 'k')]));
+    }
+
+    #[test]
+    fn char_set_collapse() {
+        // any("abc"): a set of single-char literals is one CharSet
+        let (_, r) = compiled(
+            Item::Set(vec![str_item("a"), str_item("b"), str_item("c")]),
+            str_item("x"),
+        );
+        assert!(r.insts.iter().any(|i| matches!(i, Inst::CharSet { .. })));
+        assert_eq!(first_match(&r, "c", 0), Some((1, "x".into())));
+        assert_eq!(first_match(&r, "zb", 1), Some((2, "x".into())));
+        assert_eq!(first_match(&r, "z", 0), None);
+        // ranges, nested sets and class primitives join the same set
+        let (_, r) = compiled(
+            Item::Set(vec![
+                Item::Range('a', 'c'),
+                Item::Set(vec![str_item("x")]),
+                Item::Prim(Prim::Digit),
+            ]),
+            str_item("1"),
+        );
+        assert!(
+            matches!(&r.first, FirstChars::Ranges(rs) if rs.as_ref() == [('0', '9'), ('a', 'c'), ('x', 'x')])
+        );
+        assert_eq!(first_match(&r, "7", 0), Some((1, "1".into())));
+        assert_eq!(first_match(&r, "x", 0), Some((1, "1".into())));
+        assert_eq!(first_match(&r, "y", 0), None);
+        // the second-char analysis reaches through the CharSet
+        let (_, r) = compiled(
+            Item::Concat(vec![
+                Item::Set(vec![str_item("a"), str_item("b")]),
+                str_item("q"),
+            ]),
+            str_item("x"),
+        );
+        assert!(matches!(&r.second, Some(FirstChars::Ranges(rs)) if rs.as_ref() == [('q', 'q')]));
+        // a multi-char member keeps the ordered Split chain
+        let (_, r) = compiled(
+            Item::Set(vec![str_item("ab"), str_item("c")]),
+            str_item("x"),
+        );
+        assert!(!r.insts.iter().any(|i| matches!(i, Inst::CharSet { .. })));
+        assert_eq!(first_match(&r, "ab", 0), Some((2, "x".into())));
     }
 
     #[test]
