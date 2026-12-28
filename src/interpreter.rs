@@ -497,6 +497,21 @@ fn parallel_pass(
         // unprefilterable set) are tried, in order.
         let mut matched: Option<(&CompiledRule, usize)> = None;
         for rule in plan.candidates(chars.get(pos).copied()) {
+            // The `any` bucket carries the anchor rules (their first
+            // set is LineStart/LineEnd, not a char) and the
+            // unprefilterable ones: the anchor test is O(1).
+            if !rule.first.allows(chars, pos) {
+                continue;
+            }
+            // The second consumed char, when every match consumes one —
+            // the same candidate prefilter the sequential pass runs, so
+            // an ordered block no longer sends candidates that fail on
+            // their second char to the VM.
+            if let Some(second) = &rule.second {
+                if !second.allows(chars, pos + 1) {
+                    continue;
+                }
+            }
             if let Some(end) = vm.run_rule(chars, rule, pos)? {
                 matched = Some((rule, end));
                 break;
