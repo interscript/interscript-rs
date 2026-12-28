@@ -1319,13 +1319,17 @@ impl Vm {
                 }
                 Inst::CharSet { start, len: n } => {
                     let rs = &rule.sets[*start as usize..*start as usize + *n as usize];
-                    if pos < len
-                        && rs
-                            .iter()
-                            .any(|&(lo, hi)| lo <= chars[pos] && chars[pos] <= hi)
-                    {
-                        pos += 1;
-                        true
+                    if pos < len {
+                        // The ranges are sorted and disjoint: binary
+                        // search (the posix set is 601 ranges).
+                        let c = chars[pos];
+                        let i = rs.partition_point(|&(lo, _)| lo <= c);
+                        if i > 0 && c <= rs[i - 1].1 {
+                            pos += 1;
+                            true
+                        } else {
+                            false
+                        }
                     } else {
                         false
                     }
