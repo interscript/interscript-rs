@@ -177,7 +177,8 @@ pub enum FuncallName {
     Compose,
     Decompose,
     /// `rababa config: "key"` — the Rababa Arabic diacritizer
-    /// (`imf::rababa`, the ONNX model of the config key; needs the `ml`
+    /// (`imf::rababa`: the legacy config's ONNX model, or an IMF model
+    /// id resolved through the models.yaml registry; needs the `ml`
     /// feature, native builds only).
     Rababa,
     /// The inverse of `rababa` (Ruby `reverse_function`), carried by
@@ -285,8 +286,9 @@ impl FuncallName {
             // model needed — this is what the reversed rababa map runs.
             FuncallName::RababaReverse => Ok(s.chars().filter(|c| !is_harakat(*c)).collect()),
             // The forward direction is the Rababa diacritizer (Ruby
-            // `RababaAdapter.call`): the ONNX model of the config key,
-            // provisioned and cached like the Ruby runtime does.
+            // `RababaAdapter.call`): the ONNX model of the config key
+            // (legacy "200" provisioned like the Ruby runtime does, or
+            // an IMF model id through the registry).
             FuncallName::Rababa => match kw("config") {
                 None => Err(Error::MapLogic("rababa requires config:".to_string())),
                 #[cfg(feature = "ml")]

@@ -11,6 +11,13 @@
 //! Ruby runtime provisions it (`RABABA_DATA`, then the system share
 //! directories, as `model-<config>.onnx`) and verified against the
 //! sha256 pinned here (the release carries no sidecar).
+//!
+//! A config key that is not a registered legacy config resolves as an
+//! IMF model id instead (`ara-vocalized-small-int8static-2.1`, …): the
+//! models.yaml registry locates (or downloads) the verified artifact,
+//! and the artifact kind picks the runtime — `kind: plane` runs the
+//! K-pass plane model, everything else the IMF v1 greedy
+//! encoder-decoder (`iscrs infer`'s run).
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -411,10 +418,9 @@ fn provision(cfg: &RababaConfig, key: &str) -> Result<PathBuf> {
     Ok(target)
 }
 
-/// `RababaAdapter#call`: the diacritizer of a config key, loaded once
-/// per process (Ruby memoizes one `Rababa::Diacritizer` per key too).
-pub fn diacritize(key: &str, text: &str) -> Result<String> {
-    let cfg = config_for(key)?;
+/// The registered legacy config: one session per process per key
+/// (Ruby memoizes one `Rababa::Diacritizer` per key too).
+fn diacritize_legacy(key: &str, cfg: RababaConfig, text: &str) -> Result<String> {
     static MODELS: OnceLock<Mutex<HashMap<String, Arc<Mutex<RababaModel>>>>> = OnceLock::new();
     let cache = MODELS.get_or_init(|| Mutex::new(HashMap::new()));
     let mut guard = cache
@@ -434,6 +440,121 @@ pub fn diacritize(key: &str, text: &str) -> Result<String> {
         .lock()
         .map_err(|_| rababa_err("model session busy (poisoned)"))?;
     model.diacritize_text(text)
+}
+
+/// IMF model ids carry dash-separated parts (`ara-vocalized-2.0`);
+/// legacy config keys ("200") never do. Unshaped keys keep the legacy
+/// error without touching the (network) index.
+fn looks_like_model_id(key: &str) -> bool {
+    key.contains('-')
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+/// The models.yaml index, loaded once per process on first model-id use.
+fn cached_index() -> Result<crate::imf::registry::Index> {
+    static INDEX: OnceLock<Mutex<Option<crate::imf::registry::Index>>> = OnceLock::new();
+    let slot = INDEX.get_or_init(|| Mutex::new(None));
+    let mut guard = slot
+        .lock()
+        .map_err(|_| rababa_err("index cache poisoned"))?;
+    if let Some(index) = guard.as_ref() {
+        return Ok(index.clone());
+    }
+    let index = crate::imf::registry::load_index(None)?;
+    *guard = Some(index.clone());
+    Ok(index)
+}
+
+/// A loaded IMF model behind a model-id config key: the `kind: plane`
+/// K-pass model or the IMF v1 greedy encoder-decoder.
+enum ImfModel {
+    Plane(crate::imf::plane::PlaneModel),
+    Seq2Seq(crate::imf::infer::OrtEngine),
+}
+
+impl ImfModel {
+    fn from_path(path: &Path) -> Result<Self> {
+        use crate::imf::loader::{artifact_kind, ArtifactKind};
+        match artifact_kind(path)? {
+            ArtifactKind::Plane => {
+                let art = crate::imf::plane::read_plane(path)?;
+                Ok(ImfModel::Plane(
+                    crate::imf::plane::PlaneModel::from_artifact(&art)?,
+                ))
+            }
+            ArtifactKind::ImfV1 => {
+                let graphs = crate::imf::loader::verify_and_read(path)?;
+                Ok(ImfModel::Seq2Seq(
+                    crate::imf::infer::OrtEngine::from_graphs(&graphs)?,
+                ))
+            }
+        }
+    }
+
+    /// `iscrs infer`'s run: plane models vocalize from scratch
+    /// (`preserve_diacritics: false`), IMF v1 decodes greedily to the
+    /// 512-step cap.
+    fn translate(&mut self, text: &str) -> Result<String> {
+        match self {
+            ImfModel::Plane(m) => m.translate(text, false),
+            ImfModel::Seq2Seq(e) => {
+                crate::imf::infer::translate(e, text, crate::imf::infer::MAX_DECODE_STEPS)
+            }
+        }
+    }
+}
+
+/// The IMF model-id path: resolve the id against `index` into
+/// `cache_root`, load the session once per process, run `text`.
+fn diacritize_imf_in(
+    key: &str,
+    text: &str,
+    index: &crate::imf::registry::Index,
+    cache_root: &Path,
+) -> Result<String> {
+    let canonical = index.canonical_id(key);
+    static IMF_MODELS: OnceLock<Mutex<HashMap<String, Arc<Mutex<ImfModel>>>>> = OnceLock::new();
+    let cache = IMF_MODELS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = cache
+        .lock()
+        .map_err(|_| rababa_err("model cache poisoned"))?;
+    let model = match guard.get(&canonical) {
+        Some(m) => m.clone(),
+        None => {
+            let path = crate::imf::registry::resolve_in(key, index, cache_root)?;
+            let m = Arc::new(Mutex::new(ImfModel::from_path(&path)?));
+            guard.insert(canonical.clone(), m.clone());
+            m
+        }
+    };
+    drop(guard);
+    let mut model = model
+        .lock()
+        .map_err(|_| rababa_err("model session busy (poisoned)"))?;
+    model.translate(text)
+}
+
+fn diacritize_imf(key: &str, text: &str, index: &crate::imf::registry::Index) -> Result<String> {
+    diacritize_imf_in(key, text, index, &crate::imf::registry::cache_dir())
+}
+
+/// `RababaAdapter#call`: the diacritizer of a config key, loaded once
+/// per process. A registered legacy config ("200") provisions the CBHG
+/// model; any other key shaped like an IMF model id resolves through
+/// the models.yaml registry (plane or IMF v1 runtime).
+pub fn diacritize(key: &str, text: &str) -> Result<String> {
+    match config_for(key) {
+        Ok(cfg) => diacritize_legacy(key, cfg, text),
+        Err(legacy) => {
+            if !looks_like_model_id(key) {
+                return Err(legacy);
+            }
+            let index = cached_index()?;
+            diacritize_imf(key, text, &index)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -492,5 +613,66 @@ mod tests {
     fn unknown_config_is_a_named_error() {
         assert!(config_for("200").is_ok());
         assert!(config_for("x").is_err());
+    }
+
+    #[test]
+    fn model_id_shape_gate() {
+        assert!(looks_like_model_id("ara-vocalized-small-int8static-2.1"));
+        assert!(looks_like_model_id("ara-diac-1.0"));
+        assert!(!looks_like_model_id("999"));
+        assert!(!looks_like_model_id("200"));
+        assert!(!looks_like_model_id("x"));
+        assert!(!looks_like_model_id("ara vocalized"));
+        assert!(!looks_like_model_id("ara-vocalized/../x"));
+    }
+
+    #[test]
+    fn model_id_config_errors_name_the_unknown_id() {
+        let dir = std::env::temp_dir().join(format!("iscrs-rababa-index-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("models-index.yaml");
+        std::fs::write(
+            &path,
+            "version: 1\nmodels:\n  tiny-plane-1.0:\n    filename: tiny-plane.zip\n    sha256: 0000000000000000000000000000000000000000000000000000000000000000\n",
+        )
+        .unwrap();
+        let index = crate::imf::registry::load_index(Some(path.to_str().unwrap())).unwrap();
+        let err = diacritize_imf_in("ara-vocalized-nope", "قطر", &index, &dir)
+            .expect_err("unknown model id");
+        assert!(err.to_string().contains("unknown model id"), "{err}");
+    }
+
+    #[test]
+    fn model_id_runs_the_plane_fixture_end_to_end() {
+        // same tiny-plane.zip fixture as tests/plane.rs: the K-pass
+        // loop renders "كُتُبُ" for "كتب" deterministically.
+        let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests")
+            .join("fixtures")
+            .join("tiny-plane.zip");
+        let sha = crate::imf::loader::sha256_file(&fixture).unwrap();
+        let size = std::fs::metadata(&fixture).unwrap().len();
+        let dir = std::env::temp_dir().join(format!("iscrs-rababa-imf-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let index_path = dir.join("models-index.yaml");
+        std::fs::write(
+            &index_path,
+            format!(
+                "version: 1\nmodels:\n  tiny-plane-1.0:\n    filename: tiny-plane.zip\n    url: file://{}\n    sha256: {sha}\n    size: {size}\n",
+                fixture.display()
+            ),
+        )
+        .unwrap();
+        let index = crate::imf::registry::load_index(Some(index_path.to_str().unwrap())).unwrap();
+        let cache_root = dir.join("cache");
+        assert_eq!(
+            diacritize_imf_in("tiny-plane-1.0", "كتب", &index, &cache_root).unwrap(),
+            "كُتُبُ"
+        );
+        // second call reuses the cached session and verified artifact
+        assert_eq!(
+            diacritize_imf_in("tiny-plane-1.0", "كتب", &index, &cache_root).unwrap(),
+            "كُتُبُ"
+        );
     }
 }

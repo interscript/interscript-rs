@@ -115,6 +115,50 @@ fn config_errors_are_named() {
         err.to_string().contains("no rababa config registered"),
         "{err}"
     );
+    // a non-config key without model-id shape keeps the same named
+    // error — no index lookup
+    let err = diacritize("x", "قطر").expect_err("unknown config");
+    assert!(
+        err.to_string().contains("no rababa config registered"),
+        "{err}"
+    );
+}
+
+#[test]
+fn cached_imf_model_id_diacritizes() {
+    // Offline-gated: runs only when the operator points SECRYST_INDEX
+    // at a local models.yaml index and the artifact is already in the
+    // cache (skip otherwise — CI never downloads a model).
+    let Ok(index_path) = std::env::var("SECRYST_INDEX") else {
+        eprintln!("skip: SECRYST_INDEX is not set");
+        return;
+    };
+    if !Path::new(&index_path).is_file() {
+        eprintln!("skip: SECRYST_INDEX is not a local file");
+        return;
+    }
+    let index = interscript_rs::imf::registry::load_index(Some(&index_path)).expect("local index");
+    let canonical = index.canonical_id("ara-diac-1.0");
+    let Some(entry) = index.models.get(&canonical) else {
+        eprintln!("skip: index has no {canonical}");
+        return;
+    };
+    let cached = interscript_rs::imf::registry::cache_dir()
+        .join("models")
+        .join(&canonical)
+        .join(&entry.filename);
+    if !cached.is_file() {
+        eprintln!("skip: {} is not cached", cached.display());
+        return;
+    }
+    let out = diacritize("ara-diac-1.0", "قطر").expect("diacritize via model id");
+    // same base letters, harakat added
+    let strip: String = out
+        .chars()
+        .filter(|c| !matches!(*c, '\u{064B}'..='\u{0652}'))
+        .collect();
+    assert_eq!(strip, "قطر");
+    assert!(out.chars().count() > 2, "expected harakat in {out:?}");
 }
 
 #[test]

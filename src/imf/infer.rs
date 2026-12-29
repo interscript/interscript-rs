@@ -134,10 +134,11 @@ pub(crate) fn ort_environment() -> Result<&'static ort::environment::Environment
 }
 
 impl OrtEngine {
-    /// Build sessions from verified graphs (`decoder-kv.onnx` is
-    /// selected for kv artifacts per the reference loader; this slice
-    /// implements the plain greedy loop — kv sessions decode through
-    /// the plain graph).
+    /// Build sessions from verified graphs. The plain greedy loop feeds
+    /// `input_ids` + `encoder_hidden_states` and recomputes the full
+    /// prefix each step, so it always decodes with `decoder.onnx` — a
+    /// `decoder-kv.onnx` member (kv-cache decode is not implemented)
+    /// takes `past_key_*` inputs the loop does not feed.
     pub fn from_graphs(graphs: &ArtifactGraphs) -> Result<OrtEngine> {
         let intra_threads = std::thread::available_parallelism()
             .map(|n| n.get())
@@ -164,11 +165,10 @@ impl OrtEngine {
         };
 
         let encoder = commit(&graphs.graphs["encoder.onnx"])?;
-        let decoder_name = graphs.decoder_member()?;
         let decoder = commit(&graphs
             .graphs
-            .get(decoder_name)
-            .ok_or_else(|| model_err(format!("missing verified member {decoder_name}")))?)?;
+            .get("decoder.onnx")
+            .ok_or_else(|| model_err("missing verified member decoder.onnx"))?)?;
 
         let encoder_input = encoder
             .inputs()
