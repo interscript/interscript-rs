@@ -145,6 +145,83 @@ fn language_and_stage_selection_match_the_filesystem_runtime() {
 }
 
 // ----------------------------------------------------------------------
+// Reverse mode and the reverse-name lookup
+// ----------------------------------------------------------------------
+
+/// Reverse-mode execution (`Engine::reverse_stage`, the wasm/C facade's
+/// `transliterateReverse` / `iscrs_transliterate_reverse`) is the CLI's
+/// `load` + `reverse_document` pair over the loaded sources: the
+/// document and its dependency documents reverse, and the output matches
+/// the filesystem runtime.
+#[test]
+fn reverse_stage_matches_the_filesystem_runtime() {
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/reverse_maps");
+    let mut engine = Engine::new();
+    for name in ["rev-dep-lib", "rev-dep", "rev-parallel"] {
+        let src = std::fs::read_to_string(dir.join(format!("{name}.isc"))).unwrap();
+        engine.load_map(name, &src).unwrap();
+    }
+    let rt = Runtime::new(vec![dir]);
+    for (map, input) in [("rev-dep", "men"), ("rev-dep", "pem"), ("rev-parallel", "phth")] {
+        let want = {
+            let doc = rt.load(map).unwrap();
+            let reversed = interscript_rs::reverse::reverse_document(&doc).unwrap();
+            interscript_rs::interpreter::execute_stage_pub(&reversed, "main", input, None).unwrap()
+        };
+        assert_eq!(
+            engine.reverse_stage(map, "main", input, None).unwrap(),
+            want,
+            "{map} {input}"
+        );
+    }
+    // The Ruby ground truth (tests/reverse.rs): the reversed dependency
+    // runs reversed with its parent.
+    assert_eq!(engine.reverse_stage("rev-dep", "main", "pem", None).unwrap(), "mem");
+    assert_eq!(engine.reverse_stage("rev-parallel", "main", "fats", None).unwrap(), "phaths");
+    // An unknown stage is the engine's normal stage error.
+    assert!(engine.reverse_stage("rev-dep", "nope", "pem", None).is_err());
+    // Unknown under both spellings: MapNotFound under the requested name.
+    assert_eq!(
+        engine.reverse_stage("nope-x", "main", "a", None).unwrap_err().to_string(),
+        interscript_rs::Error::MapNotFound("nope-x".into()).to_string()
+    );
+    // Reverse mode resolves through the reverse-name lookup first, then
+    // reverses: the reversed spelling of a loaded forward map is that
+    // forward map again (load returns it reversed, reverse flips it back).
+    let rev = interscript_rs::reverse::reverse_name("rev-parallel");
+    assert_eq!(rev, "rev-parallel-reverse");
+    assert_eq!(
+        engine.reverse_stage(&rev, "main", "fats", None).unwrap(),
+        rt.transliterate("rev-parallel", "fats").unwrap()
+    );
+}
+
+/// The reverse-name lookup (`DSL.parse` parity) is the same on the each
+/// enumeration as on `transliterate`: the loaded forward document runs
+/// reversed under its swapped name.
+#[test]
+fn reverse_name_lookup_serves_transliterate_each() {
+    use interscript_rs::reverse::reverse_name;
+    let src = r#"system "T:each-rev-Cyrl-Latn:1" {
+stage main { sub "X" any(["a", "b"]) }
+}"#;
+    let mut engine = Engine::new();
+    engine.load_map("rev-each-Cyrl-Latn-1", src).unwrap();
+    let rev = reverse_name("rev-each-Cyrl-Latn-1");
+    assert_eq!(rev, "rev-each-Latn-Cyrl-1");
+    // Reversed: any(["a","b"]) -> "X"; the to-side any() is gone from the
+    // reversed document, so the enumeration is the single result.
+    assert_eq!(engine.transliterate(&rev, "a").unwrap(), "X");
+    let mut out = Vec::new();
+    engine.transliterate_each(&rev, "a", &mut |s| out.push(s.to_string())).unwrap();
+    assert_eq!(out, ["X"]);
+    // Forward enumeration for the same document over its to-side any().
+    let mut fwd = Vec::new();
+    engine.transliterate_each("rev-each-Cyrl-Latn-1", "X", &mut |s| fwd.push(s.to_string())).unwrap();
+    assert_eq!(fwd, ["a", "b"]);
+}
+
+// ----------------------------------------------------------------------
 // Dependencies
 // ----------------------------------------------------------------------
 

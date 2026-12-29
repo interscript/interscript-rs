@@ -91,5 +91,11 @@ jobs:
       - name: Build both wasm modules
         run: tools/wasm/build.sh wasm
 
+      # The wasm-bindgen entries that return JS values (transliterateEach
+      # -> string[], thrown errors) cannot run under `cargo test` on the
+      # host target: drive the built module from Node instead.
+      - name: wasm-bindgen facade smoke test
+        run: node tools/wasm/facade-smoke.mjs wasm
+
       - name: C ABI in wasmtime
         run: cargo test --no-default-features --features capi --test wasm_capi -- --nocapture

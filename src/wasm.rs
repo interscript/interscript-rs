@@ -126,6 +126,43 @@ impl Engine {
             .map_err(into_js)
     }
 
+    /// `Interscript.transliterate_each(map, string)` — every result of
+    /// the to-side `any(...)` alternatives, enumerated as Ruby's
+    /// cartesian product (first choice varies slowest). `stage` defaults
+    /// to `main`; `language` is the ISC-WF-1 W3 selection
+    /// (`undefined`/`null` = none).
+    #[wasm_bindgen(js_name = transliterateEach)]
+    pub fn transliterate_each(
+        &self,
+        name: &str,
+        text: &str,
+        stage: Option<String>,
+        language: Option<String>,
+    ) -> Result<Vec<JsString>, JsValue> {
+        each_strings(&self.core, name, text, stage.as_deref(), language.as_deref())
+            .map(|out| js_strings(&out))
+            .map_err(into_js)
+    }
+
+    /// Reverse-mode transliteration (`iscrs reverse`): run one named
+    /// stage of the document REVERSED (`Document#reverse` parity;
+    /// dependencies reverse with it). `name` resolves like
+    /// `transliterateStage` — the loaded document, else the loaded
+    /// reversed-name sibling reversed — and the resolved document is
+    /// reversed before execution.
+    #[wasm_bindgen(js_name = transliterateReverse)]
+    pub fn transliterate_reverse(
+        &self,
+        name: &str,
+        stage: &str,
+        text: &str,
+        language: Option<String>,
+    ) -> Result<String, JsValue> {
+        self.core
+            .reverse_stage(name, stage, text, language.as_deref())
+            .map_err(into_js)
+    }
+
     /// Run a loaded map's embedded tests.
     #[wasm_bindgen(js_name = runMapTests)]
     pub fn run_map_tests(&self, name: &str) -> Result<TestReport, JsValue> {
@@ -329,6 +366,31 @@ pub fn transliterate(name: &str, text: &str) -> Result<String, JsValue> {
     with_default(|engine| engine.transliterate(name, text)).map_err(into_js)
 }
 
+/// `Engine::transliterateEach` on the process-wide default engine.
+#[wasm_bindgen(js_name = transliterateEach)]
+pub fn transliterate_each(
+    name: &str,
+    text: &str,
+    stage: Option<String>,
+    language: Option<String>,
+) -> Result<Vec<JsString>, JsValue> {
+    with_default(|engine| each_strings(engine, name, text, stage.as_deref(), language.as_deref()))
+        .map(|out| js_strings(&out))
+        .map_err(into_js)
+}
+
+/// `Engine::transliterateReverse` on the process-wide default engine.
+#[wasm_bindgen(js_name = transliterateReverse)]
+pub fn transliterate_reverse(
+    name: &str,
+    stage: &str,
+    text: &str,
+    language: Option<String>,
+) -> Result<String, JsValue> {
+    with_default(|engine| engine.reverse_stage(name, stage, text, language.as_deref()))
+        .map_err(into_js)
+}
+
 /// `Engine::runMapTests` on the process-wide default engine.
 #[wasm_bindgen(js_name = runMapTests)]
 pub fn run_map_tests(name: &str) -> Result<TestReport, JsValue> {
@@ -380,10 +442,95 @@ fn js_strings(values: &[String]) -> Vec<JsString> {
     values.iter().map(|v| JsString::from(v.as_str())).collect()
 }
 
+/// The `transliterateEach` enumeration as plain strings (stage defaults
+/// to `main`), before the JS boundary conversion.
+fn each_strings(
+    engine: &Core,
+    name: &str,
+    text: &str,
+    stage: Option<&str>,
+    language: Option<&str>,
+) -> crate::Result<Vec<String>> {
+    let mut out = Vec::new();
+    engine.transliterate_each_stage(name, stage.unwrap_or("main"), text, language, &mut |s| {
+        out.push(s.to_string())
+    })?;
+    Ok(out)
+}
+
 fn no_map(name: &str) -> String {
     format!("map {name:?} is not loaded (loadMap / loadBundle first)")
 }
 
 fn into_js(error: crate::Error) -> JsValue {
     JsValue::from_str(&error.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    //! The facade's host-target tests: the paths that carry no JS value
+    //! (`transliterateReverse` succeeds into a `String`; the each
+    //! enumeration helper is plain Rust). Values that DO cross as
+    //! `JsValue`/`JsString` cannot be built on the host target — the
+    //! wasm-bindgen runtime is wasm32-only — and are asserted on the
+    //! built module (`tests/wasm_capi.rs`, `tools/wasm/`).
+
+    use super::*;
+
+    const REV: &str = r#"system "T:wasm-rev-Cyrl-Latn:1" {
+stage main { sub "а" "a" }
+stage alt { sub "б" "b" }
+}"#;
+    const EACH: &str = r#"system "T:wasm-each:1" {
+stage main {
+  sub "X" any(["a", "b"])
+  sub "Y" any(["c", "d"])
+}
+}"#;
+
+    #[test]
+    fn transliterate_reverse_runs_the_reversed_document() {
+        let mut engine = Engine::new();
+        engine.load_map("wasm-rev-Cyrl-Latn-1", REV).unwrap();
+        assert_eq!(engine.transliterate("wasm-rev-Cyrl-Latn-1", "а").unwrap(), "a");
+        assert_eq!(
+            engine.transliterate_reverse("wasm-rev-Cyrl-Latn-1", "main", "a", None).unwrap(),
+            "а"
+        );
+        assert_eq!(
+            engine.transliterate_reverse("wasm-rev-Cyrl-Latn-1", "alt", "b", None).unwrap(),
+            "б"
+        );
+        // The reverse-name lookup: the forward map loaded under its own
+        // name serves the swapped code reversed in forward mode ...
+        assert_eq!(engine.transliterate("wasm-rev-Latn-Cyrl-1", "a").unwrap(), "а");
+        // ... and reverse mode on the swapped code is the CLI's load +
+        // reverse: reversed once by the lookup, once by reverse mode.
+        assert_eq!(
+            engine.transliterate_reverse("wasm-rev-Latn-Cyrl-1", "main", "а", None).unwrap(),
+            "a"
+        );
+    }
+
+    #[test]
+    fn transliterate_reverse_module_entry_uses_the_default_engine() {
+        load_map("wasm-default-rev-Cyrl-Latn-1", REV).unwrap();
+        assert_eq!(
+            transliterate_reverse("wasm-default-rev-Cyrl-Latn-1", "main", "a", None).unwrap(),
+            "а"
+        );
+    }
+
+    #[test]
+    fn each_strings_enumerates_in_ruby_order_with_main_as_default_stage() {
+        let mut engine = Core::new();
+        engine.load_map("wasm-each", EACH).unwrap();
+        assert_eq!(each_strings(&engine, "wasm-each", "XY", None, None).unwrap(), ["ac", "ad", "bc", "bd"]);
+        assert_eq!(
+            each_strings(&engine, "wasm-each", "XY", Some("main"), None).unwrap(),
+            ["ac", "ad", "bc", "bd"]
+        );
+        let err = each_strings(&engine, "wasm-each", "XY", Some("nope"), None).unwrap_err();
+        assert!(err.to_string().contains("nope"), "{err}");
+    }
 }

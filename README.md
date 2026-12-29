@@ -140,9 +140,9 @@ epic (rs#61): the fast engine (rs#62) made consumable everywhere.
   sources instead of a load path. Dependency-first bundle loading, per-map
   tolerant with a report.
 - `src/wasm.rs` (feature `wasm`) — the wasm-bindgen facade: `Engine` plus
-  module-level `loadBundle` / `transliterate` / `runMapTests` /
-  `mapDependencies`. `wasm-opt -Oz`, **2.43 MiB** (gzip in
-  [tools/wasm/README.md](tools/wasm/README.md)).
+  module-level `loadBundle` / `transliterate` / `transliterateEach` /
+  `transliterateReverse` / `runMapTests` / `mapDependencies`. `wasm-opt -Oz`,
+  **2.43 MiB** (gzip in [tools/wasm/README.md](tools/wasm/README.md)).
 - `src/capi.rs` (feature `capi`) — the same engine behind a **C ABI**
   (`iscrs_*`, `extern "C"`), for hosts that embed the module in wasmtime
   rather than JavaScript: Python (interscript-py#59), and Ruby's wasm engine
