@@ -33,9 +33,11 @@ serves one map set).
 | `engine.transliterate(name, text)` → `string` | `Interscript.transliterate` (stage `main`, no language selection) |
 | `engine.transliterateLang(name, text, language?)` | ISC-WF-1 W3 language selection (`null`/`undefined` = none; an undeclared language behaves like none) |
 | `engine.transliterateStage(name, stage, text, language?)` | run one named stage |
+| `engine.transliterateEach(name, text, stage?, language?)` → `string[]` | every result of the to-side `any(...)` alternatives, Ruby's enumeration order (`stage` defaults to `main`) |
+| `engine.transliterateReverse(name, stage, text, language?)` → `string` | reverse-mode (`iscrs reverse`): one named stage of the document reversed; dependency documents reverse with it |
 | `engine.runMapTests(name)` → `TestReport` | the map's own embedded tests (`{passed, failed, failures, ok}`) |
 | `engine.stageNames(name)` / `mapInfo(name)` / `mapNames()` / `mapCount()` / `hasMap(name)` | introspection |
-| `loadMap` · `loadBundle` · `transliterate` · `runMapTests` · `mapNames` | the same, on the default engine |
+| `loadMap` · `loadBundle` · `transliterate` · `transliterateEach` · `transliterateReverse` · `runMapTests` · `mapNames` | the same, on the default engine |
 | `mapDependencies(source)` → `string[]` | the `dependency "x"` targets a source declares — the closure walker a lazy host uses before fetching |
 | `version()` | the crate version that built the binary (record it next to a parity sha) |
 
@@ -236,7 +238,7 @@ node tools/wasm-parity/parity.mjs all    # needs a sibling maps checkout
 `src/wasm.rs` is the JavaScript facade; `src/capi.rs` (feature `capi`) is
 the facade for every OTHER host — Ruby through wasmtime-rb
 (interscript-ruby#886), Python through wasmtime-py (interscript-py#59),
-anything that can call a C function. Seventeen `extern "C"` exports over
+anything that can call a C function. Twenty `extern "C"` exports over
 the SAME `engine::Engine` the JS facade calls — no second engine, no
 logic of their own — so the parity record above is this surface's parity
 record too. The contract (handles, memory, ownership, status codes,
@@ -254,6 +256,9 @@ way a non-JS host embeds it.
 | `iscrs_transliterate(engine, name_ptr, name_len, text_ptr, text_len, ptr_out, len_out)` | the output text (allocated) |
 | `iscrs_transliterate_lang(..., lang_ptr, lang_len, ptr_out, len_out)` | the same, with a language selection (null = none) |
 | `iscrs_transliterate_stage(..., stage_ptr, stage_len, ..., ptr_out, len_out)` | the same, one named stage |
+| `iscrs_transliterate_each(engine, name_ptr, name_len, stage_ptr, stage_len, text_ptr, text_len, lang_ptr, lang_len, ptr_out, len_out)` | a JSON array of every `transliterate_each` result |
+| `iscrs_transliterate_reverse(engine, name_ptr, name_len, text_ptr, text_len, ptr_out, len_out)` | the output text of the reversed document (stage `main`, no language) |
+| `iscrs_transliterate_reverse_stage(..., stage_ptr, stage_len, ..., ptr_out, len_out)` | the same, one named stage of the reversed document |
 | `iscrs_last_load_report(engine, ptr_out, len_out)` | the JSON `LoadReport` of the last bundle load |
 | `iscrs_map_count(engine)` / `iscrs_has_map(engine, name_ptr, name_len)` | counts / `1` or `0` |
 | `iscrs_map_names(engine, ptr_out, len_out)` / `iscrs_map_info(engine, name_ptr, name_len, ptr_out, len_out)` / `iscrs_run_map_tests(engine, name_ptr, name_len, ptr_out, len_out)` | JSON (`string[]`, `MapInfo`, `TestReport`) |

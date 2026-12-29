@@ -50,7 +50,7 @@ use wasmtime::{Caller, Config, Engine as WasmEngine, ExternType, Instance, Linke
 
 const CORPUS: &str = "tests/corpus";
 const GOLDEN: &str = "tests/golden/isc-wf0.jsonl";
-const EXPORTS: [&str; 17] = [
+const EXPORTS: [&str; 20] = [
     "iscrs_version",
     "iscrs_engine_new",
     "iscrs_engine_free",
@@ -62,6 +62,9 @@ const EXPORTS: [&str; 17] = [
     "iscrs_transliterate",
     "iscrs_transliterate_lang",
     "iscrs_transliterate_stage",
+    "iscrs_transliterate_each",
+    "iscrs_transliterate_reverse",
+    "iscrs_transliterate_reverse_stage",
     "iscrs_map_count",
     "iscrs_has_map",
     "iscrs_map_names",
@@ -341,6 +344,90 @@ impl Host {
         let cell = self.alloc(8);
         let f: wasmtime::TypedFunc<(i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32), i32> =
             self.func("iscrs_transliterate_stage").typed(&self.store).unwrap();
+        let rc = f
+            .call(&mut self.store, (engine, mp, ml, sp, sl, tp, tl, lp, ll, cell, cell + 4))
+            .expect("no trap");
+        for (p, l) in [(mp, ml), (sp, sl), (tp, tl), (lp, ll)] {
+            self.free(p, l);
+        }
+        if rc == OK {
+            Ok(self.take(cell))
+        } else {
+            Err(rc)
+        }
+    }
+
+    /// `iscrs_transliterate_each`: a JSON array of strings through the
+    /// out-parameter cell.
+    fn transliterate_each(
+        &mut self,
+        engine: i32,
+        map: &[u8],
+        stage: &[u8],
+        text: &[u8],
+        language: Option<&[u8]>,
+    ) -> Result<String, i32> {
+        let (mp, ml) = self.put(map);
+        let (sp, sl) = self.put(stage);
+        let (tp, tl) = self.put(text);
+        let (lp, ll) = match language {
+            Some(lang) => self.put(lang),
+            None => (0, 0),
+        };
+        let cell = self.alloc(8);
+        let f: wasmtime::TypedFunc<(i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32), i32> =
+            self.func("iscrs_transliterate_each").typed(&self.store).unwrap();
+        let rc = f
+            .call(&mut self.store, (engine, mp, ml, sp, sl, tp, tl, lp, ll, cell, cell + 4))
+            .expect("no trap");
+        for (p, l) in [(mp, ml), (sp, sl), (tp, tl), (lp, ll)] {
+            self.free(p, l);
+        }
+        if rc == OK {
+            Ok(self.take(cell))
+        } else {
+            Err(rc)
+        }
+    }
+
+    /// `iscrs_transliterate_reverse`: stage `main`, no language.
+    fn transliterate_reverse(&mut self, engine: i32, map: &[u8], text: &[u8]) -> Result<String, i32> {
+        let (mp, ml) = self.put(map);
+        let (tp, tl) = self.put(text);
+        let cell = self.alloc(8);
+        let f: wasmtime::TypedFunc<(i32, i32, i32, i32, i32, i32, i32), i32> =
+            self.func("iscrs_transliterate_reverse").typed(&self.store).unwrap();
+        let rc = f
+            .call(&mut self.store, (engine, mp, ml, tp, tl, cell, cell + 4))
+            .expect("no trap");
+        self.free(mp, ml);
+        self.free(tp, tl);
+        if rc == OK {
+            Ok(self.take(cell))
+        } else {
+            Err(rc)
+        }
+    }
+
+    /// `iscrs_transliterate_reverse_stage`: the full signature.
+    fn transliterate_reverse_stage(
+        &mut self,
+        engine: i32,
+        map: &[u8],
+        stage: &[u8],
+        text: &[u8],
+        language: Option<&[u8]>,
+    ) -> Result<String, i32> {
+        let (mp, ml) = self.put(map);
+        let (sp, sl) = self.put(stage);
+        let (tp, tl) = self.put(text);
+        let (lp, ll) = match language {
+            Some(lang) => self.put(lang),
+            None => (0, 0),
+        };
+        let cell = self.alloc(8);
+        let f: wasmtime::TypedFunc<(i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32), i32> =
+            self.func("iscrs_transliterate_reverse_stage").typed(&self.store).unwrap();
         let rc = f
             .call(&mut self.store, (engine, mp, ml, sp, sl, tp, tl, lp, ll, cell, cell + 4))
             .expect("no trap");
@@ -682,6 +769,103 @@ fn capi_status_codes_and_last_error_cross_the_ffi() {
     native.load_map("rs-libdep", &vendored("rs-libdep")).unwrap();
     assert_eq!(got, native.transliterate("rs-libdep", "a\u{FFFD}7").unwrap());
     assert_eq!(got, "a\u{FFFD}#");
+    host.engine_free(engine);
+}
+
+#[test]
+fn capi_each_and_reverse_cross_the_ffi() {
+    let Some(wasm) = read_module(&capi_module_path()) else { return };
+    let mut host = Host::instantiate(&wasm);
+    let engine = host.engine_new();
+
+    // transliterate_each: the to-side any() product, Ruby order, a JSON
+    // array across the boundary.
+    const EACH: &str = r#"system "T:capi-each:1" {
+stage main {
+  sub "X" any(["a", "b"])
+  sub "Y" any(["c", "d"])
+}
+}"#;
+    assert_eq!(host.load_map(engine, b"capi-each", EACH.as_bytes()), OK);
+    assert_eq!(
+        host.transliterate_each(engine, b"capi-each", b"main", b"XY", None).unwrap(),
+        r#"["ac","ad","bc","bd"]"#
+    );
+    // An undeclared language selection is inert.
+    assert_eq!(
+        host.transliterate_each(engine, b"capi-each", b"main", b"XY", Some(b"und")).unwrap(),
+        r#"["ac","ad","bc","bd"]"#
+    );
+    let mut native = Native::new();
+    native.load_map("capi-each", EACH).unwrap();
+    let mut want = Vec::new();
+    native.transliterate_each("capi-each", "XY", &mut |s| want.push(s.to_string())).unwrap();
+    assert_eq!(
+        serde_json::from_str::<Vec<String>>(
+            &host.transliterate_each(engine, b"capi-each", b"main", b"XY", None).unwrap()
+        )
+        .unwrap(),
+        want
+    );
+    assert_eq!(
+        host.transliterate_each(engine, b"capi-each", b"nope", b"XY", None),
+        Err(ERR_ENGINE)
+    );
+    assert_eq!(
+        host.last_error(engine),
+        native
+            .transliterate_each_stage("capi-each", "nope", "XY", None, &mut |_| {})
+            .unwrap_err()
+            .to_string()
+    );
+
+    // Reverse mode: the loaded forward map run reversed, a named stage
+    // with the full signature, and the reverse-name lookup through the
+    // ordinary exports (DSL.parse parity).
+    const REV: &str = r#"system "T:capi-rev-Cyrl-Latn:1" {
+stage main { sub "а" "a" }
+stage alt { sub "б" "b" }
+}"#;
+    assert_eq!(host.load_map(engine, b"capi-rev-Cyrl-Latn-1", REV.as_bytes()), OK);
+    assert_eq!(
+        host.transliterate(engine, b"capi-rev-Cyrl-Latn-1", "а".as_bytes()).unwrap(),
+        "a"
+    );
+    assert_eq!(
+        host.transliterate(engine, b"capi-rev-Latn-Cyrl-1", b"a").unwrap(),
+        "а"
+    );
+    assert_eq!(
+        host.transliterate_reverse(engine, b"capi-rev-Cyrl-Latn-1", b"a").unwrap(),
+        "а"
+    );
+    assert_eq!(
+        host.transliterate_reverse_stage(engine, b"capi-rev-Cyrl-Latn-1", b"alt", b"b", None)
+            .unwrap(),
+        "б"
+    );
+    native.load_map("capi-rev-Cyrl-Latn-1", REV).unwrap();
+    assert_eq!(
+        host.transliterate_reverse(engine, b"capi-rev-Cyrl-Latn-1", b"a").unwrap(),
+        native.reverse_stage("capi-rev-Cyrl-Latn-1", "main", "a", None).unwrap()
+    );
+    assert_eq!(
+        host.transliterate_reverse_stage(engine, b"capi-rev-Cyrl-Latn-1", b"alt", b"b", None)
+            .unwrap(),
+        native.reverse_stage("capi-rev-Cyrl-Latn-1", "alt", "b", None).unwrap()
+    );
+    // Reverse mode on the reversed code: resolve reverses the forward
+    // document, reverse mode reverses it back (the CLI's load + reverse).
+    assert_eq!(
+        host.transliterate_reverse(engine, b"capi-rev-Latn-Cyrl-1", "а".as_bytes()).unwrap(),
+        "a"
+    );
+    assert_eq!(
+        host.transliterate_reverse(engine, b"nope", b"a"),
+        Err(ERR_ENGINE)
+    );
+    assert_eq!(host.last_error(engine), native.reverse_stage("nope", "main", "a", None).unwrap_err().to_string());
+
     host.engine_free(engine);
 }
 

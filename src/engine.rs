@@ -491,6 +491,24 @@ impl Engine {
         crate::interpreter::execute_stage_pub(&doc, stage, input, language)
     }
 
+    /// `iscrs reverse`: run one named stage of the document REVERSED
+    /// (`Document#reverse` parity; dependency documents reverse with
+    /// it). `name` resolves like [`Engine::transliterate_stage`] — the
+    /// loaded document, else the loaded reversed-name sibling reversed —
+    /// and that resolved document is reversed again and executed, the
+    /// same `load` + `reverse_document` pair the CLI runs.
+    pub fn reverse_stage(
+        &self,
+        name: &str,
+        stage: &str,
+        input: &str,
+        language: Option<&str>,
+    ) -> Result<String> {
+        let doc = self.resolve(name)?;
+        let reversed = crate::reverse::reverse_document(&doc)?;
+        crate::interpreter::execute_stage_pub(&reversed, stage, input, language)
+    }
+
     /// `Interscript.transliterate_each(map, string) { |out| ... }` —
     /// stage `main`, no language selection.
     pub fn transliterate_each(&self, name: &str, input: &str, f: &mut dyn FnMut(&str)) -> Result<()> {

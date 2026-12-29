@@ -72,6 +72,8 @@
 //! | [`iscrs_load_map`] | nothing |
 //! | [`iscrs_last_load_report`] | the JSON `LoadReport` |
 //! | [`iscrs_transliterate`] / [`iscrs_transliterate_lang`] / [`iscrs_transliterate_stage`] | the output text |
+//! | [`iscrs_transliterate_each`] | a JSON array of every result |
+//! | [`iscrs_transliterate_reverse`] / [`iscrs_transliterate_reverse_stage`] | the output text of the reversed document |
 //! | [`iscrs_map_count`] / [`iscrs_has_map`] | nothing |
 //! | [`iscrs_map_names`] | a JSON array of names |
 //! | [`iscrs_map_info`] | the JSON `MapInfo` |
@@ -522,6 +524,136 @@ pub unsafe extern "C" fn iscrs_transliterate_stage(
         };
         let lang = if lang_ptr.is_null() { None } else { Some(lang.as_ref()) };
         let result = handle.core.borrow().transliterate_stage(&name, &stage, &text, lang);
+        match result {
+            Ok(out) => finish(handle, ptr_out, len_out, &out),
+            Err(e) => handle.fail(e.to_string()),
+        }
+    })
+}
+
+/// `Interscript.transliterate_each(map, string)` — every result of the
+/// to-side `any(...)` alternatives, in Ruby's enumeration order, as a
+/// JSON array of strings (allocated; free with [`iscrs_free`]). A null
+/// `lang_ptr` is no language selection.
+///
+/// # Safety
+///
+/// Input pointers must be valid for reads of their lengths when non-zero;
+/// out-parameters must be writable.
+#[no_mangle]
+pub unsafe extern "C" fn iscrs_transliterate_each(
+    engine: *mut Handle,
+    name_ptr: *const u8,
+    name_len: usize,
+    stage_ptr: *const u8,
+    stage_len: usize,
+    text_ptr: *const u8,
+    text_len: usize,
+    lang_ptr: *const u8,
+    lang_len: usize,
+    ptr_out: *mut *mut u8,
+    len_out: *mut usize,
+) -> c_int {
+    guarded(engine, |handle| {
+        if !require_out(handle, ptr_out, len_out) {
+            return ISCRS_ERR_INVALID_ARGUMENT;
+        }
+        let (Some(name), Some(stage), Some(text), Some(lang)) = (unsafe {
+            (
+                input_str(name_ptr, name_len),
+                input_str(stage_ptr, stage_len),
+                input_str(text_ptr, text_len),
+                input_str(lang_ptr, lang_len),
+            )
+        }) else {
+            return handle.invalid("null map name, stage, text or language pointer with a non-zero length");
+        };
+        let lang = if lang_ptr.is_null() { None } else { Some(lang.as_ref()) };
+        let mut out: Vec<String> = Vec::new();
+        let result = handle
+            .core
+            .borrow()
+            .transliterate_each_stage(&name, &stage, &text, lang, &mut |s| out.push(s.to_string()));
+        match result {
+            Ok(()) => finish(handle, ptr_out, len_out, &json(&out)),
+            Err(e) => handle.fail(e.to_string()),
+        }
+    })
+}
+
+/// `iscrs reverse` on stage `main`, no language selection: run the
+/// loaded map's document REVERSED (`Document#reverse` parity;
+/// dependency documents reverse with it).
+///
+/// # Safety
+///
+/// Input pointers must be valid for reads of their lengths when non-zero;
+/// out-parameters must be writable.
+#[no_mangle]
+pub unsafe extern "C" fn iscrs_transliterate_reverse(
+    engine: *mut Handle,
+    name_ptr: *const u8,
+    name_len: usize,
+    text_ptr: *const u8,
+    text_len: usize,
+    ptr_out: *mut *mut u8,
+    len_out: *mut usize,
+) -> c_int {
+    guarded(engine, |handle| {
+        if !require_out(handle, ptr_out, len_out) {
+            return ISCRS_ERR_INVALID_ARGUMENT;
+        }
+        let (Some(name), Some(text)) = (unsafe {
+            (input_str(name_ptr, name_len), input_str(text_ptr, text_len))
+        }) else {
+            return handle.invalid("null map name or text pointer with a non-zero length");
+        };
+        let result = handle.core.borrow().reverse_stage(&name, "main", &text, None);
+        match result {
+            Ok(out) => finish(handle, ptr_out, len_out, &out),
+            Err(e) => handle.fail(e.to_string()),
+        }
+    })
+}
+
+/// `iscrs reverse` with a named stage and an optional language selection
+/// (a null `lang_ptr` is no selection): run the loaded map's document
+/// REVERSED.
+///
+/// # Safety
+///
+/// Input pointers must be valid for reads of their lengths when non-zero;
+/// out-parameters must be writable.
+#[no_mangle]
+pub unsafe extern "C" fn iscrs_transliterate_reverse_stage(
+    engine: *mut Handle,
+    name_ptr: *const u8,
+    name_len: usize,
+    stage_ptr: *const u8,
+    stage_len: usize,
+    text_ptr: *const u8,
+    text_len: usize,
+    lang_ptr: *const u8,
+    lang_len: usize,
+    ptr_out: *mut *mut u8,
+    len_out: *mut usize,
+) -> c_int {
+    guarded(engine, |handle| {
+        if !require_out(handle, ptr_out, len_out) {
+            return ISCRS_ERR_INVALID_ARGUMENT;
+        }
+        let (Some(name), Some(stage), Some(text), Some(lang)) = (unsafe {
+            (
+                input_str(name_ptr, name_len),
+                input_str(stage_ptr, stage_len),
+                input_str(text_ptr, text_len),
+                input_str(lang_ptr, lang_len),
+            )
+        }) else {
+            return handle.invalid("null map name, stage, text or language pointer with a non-zero length");
+        };
+        let lang = if lang_ptr.is_null() { None } else { Some(lang.as_ref()) };
+        let result = handle.core.borrow().reverse_stage(&name, &stage, &text, lang);
         match result {
             Ok(out) => finish(handle, ptr_out, len_out, &out),
             Err(e) => handle.fail(e.to_string()),
@@ -1093,6 +1225,185 @@ mod tests {
         assert_eq!(message, core.transliterate_stage("capi", "nope", "a", None).unwrap_err().to_string());
 
         for (ptr, len) in [(name, name_len), (src, src_len), (text, text_len), (lang, lang_len), (stage, stage_len), (nope, nope_len)] {
+            release((ptr, len));
+        }
+        unsafe { iscrs_engine_free(engine) };
+    }
+
+    #[test]
+    fn each_returns_the_alternatives_as_a_json_array() {
+        const EACH: &str = r#"system "T:capi-each:1" {
+stage main {
+  sub "X" any(["a", "b"])
+  sub "Y" any(["c", "d"])
+}
+stage alt { sub "X" "z" }
+}"#;
+        let engine = engine();
+        let (name, name_len) = put(b"capi-each");
+        let (src, src_len) = put(EACH.as_bytes());
+        assert_eq!(unsafe { iscrs_load_map(engine, name, name_len, src, src_len) }, ISCRS_OK);
+        let (text, text_len) = put(b"XY");
+        let (stage, stage_len) = put(b"main");
+        let cell = Cell::new();
+        let (p, l) = cell.out();
+
+        // Ruby order: the first choice varies slowest.
+        assert_eq!(
+            unsafe {
+                iscrs_transliterate_each(
+                    engine, name, name_len, stage, stage_len, text, text_len,
+                    std::ptr::null(), 0, p, l,
+                )
+            },
+            ISCRS_OK
+        );
+        assert_eq!(cell.take(), r#"["ac","ad","bc","bd"]"#);
+
+        // A different stage, with a language that is not declared (inert).
+        let (alt, alt_len) = put(b"alt");
+        let (lang, lang_len) = put(b"und");
+        assert_eq!(
+            unsafe {
+                iscrs_transliterate_each(
+                    engine, name, name_len, alt, alt_len, text, text_len, lang, lang_len, p, l,
+                )
+            },
+            ISCRS_OK
+        );
+        assert_eq!(cell.take(), r#"["zY"]"#);
+
+        // The same enumeration as the native engine.
+        let mut core = Core::new();
+        core.load_map("capi-each", EACH).unwrap();
+        let mut want = Vec::new();
+        core.transliterate_each("capi-each", "XY", &mut |s| want.push(s.to_string())).unwrap();
+        assert_eq!(want, ["ac", "ad", "bc", "bd"]);
+
+        // Unknown stage: the engine's own error message.
+        let (nope, nope_len) = put(b"nope");
+        assert_eq!(
+            unsafe {
+                iscrs_transliterate_each(
+                    engine, name, name_len, nope, nope_len, text, text_len,
+                    std::ptr::null(), 0, p, l,
+                )
+            },
+            ISCRS_ERR_ENGINE
+        );
+        unsafe { iscrs_last_error(engine, p, l) };
+        assert_eq!(
+            cell.take(),
+            core.transliterate_each_stage("capi-each", "nope", "XY", None, &mut |_| {})
+                .unwrap_err()
+                .to_string()
+        );
+
+        for (ptr, len) in [
+            (name, name_len), (src, src_len), (text, text_len), (stage, stage_len),
+            (alt, alt_len), (lang, lang_len), (nope, nope_len),
+        ] {
+            release((ptr, len));
+        }
+        unsafe { iscrs_engine_free(engine) };
+    }
+
+    #[test]
+    fn reverse_runs_the_reversed_document() {
+        const REV: &str = r#"system "T:capi-rev-Cyrl-Latn:1" {
+stage main { sub "а" "a" }
+stage alt { sub "б" "b" }
+}"#;
+        let engine = engine();
+        let (name, name_len) = put(b"capi-rev-Cyrl-Latn-1");
+        let (src, src_len) = put(REV.as_bytes());
+        assert_eq!(unsafe { iscrs_load_map(engine, name, name_len, src, src_len) }, ISCRS_OK);
+        let cell = Cell::new();
+        let (p, l) = cell.out();
+
+        // Forward: а -> a.
+        let (a_cyr, a_cyr_len) = put("а".as_bytes());
+        assert_eq!(
+            unsafe { iscrs_transliterate(engine, name, name_len, a_cyr, a_cyr_len, p, l) },
+            ISCRS_OK
+        );
+        assert_eq!(cell.take(), "a");
+
+        // Reverse mode: a -> а (`iscrs reverse`).
+        let (a_lat, a_lat_len) = put(b"a");
+        assert_eq!(
+            unsafe { iscrs_transliterate_reverse(engine, name, name_len, a_lat, a_lat_len, p, l) },
+            ISCRS_OK
+        );
+        assert_eq!(cell.take(), "а");
+
+        // A named stage through the full signature, no language selection.
+        let (stage, stage_len) = put(b"alt");
+        let (b_lat, b_lat_len) = put(b"b");
+        assert_eq!(
+            unsafe {
+                iscrs_transliterate_reverse_stage(
+                    engine, name, name_len, stage, stage_len, b_lat, b_lat_len,
+                    std::ptr::null(), 0, p, l,
+                )
+            },
+            ISCRS_OK
+        );
+        assert_eq!(cell.take(), "б");
+
+        // Reverse-name lookup through the ordinary exports: the reversed
+        // code runs the loaded forward map reversed (DSL.parse parity).
+        let (rev_name, rev_len) = put(b"capi-rev-Latn-Cyrl-1");
+        assert_eq!(
+            unsafe { iscrs_transliterate(engine, rev_name, rev_len, a_lat, a_lat_len, p, l) },
+            ISCRS_OK
+        );
+        assert_eq!(cell.take(), "а");
+        // Reverse mode on the reversed code resolves the forward document
+        // reversed and then reverses it back: the CLI's load + reverse.
+        assert_eq!(
+            unsafe { iscrs_transliterate_reverse(engine, rev_name, rev_len, a_cyr, a_cyr_len, p, l) },
+            ISCRS_OK
+        );
+        assert_eq!(cell.take(), "a");
+
+        // Unknown map: the engine's own message.
+        let (nope, nope_len) = put(b"capi-rev-nope");
+        assert_eq!(
+            unsafe { iscrs_transliterate_reverse(engine, nope, nope_len, a_lat, a_lat_len, p, l) },
+            ISCRS_ERR_ENGINE
+        );
+        unsafe { iscrs_last_error(engine, p, l) };
+        let mut core = Core::new();
+        core.load_map("capi-rev-Cyrl-Latn-1", REV).unwrap();
+        assert_eq!(
+            cell.take(),
+            core.reverse_stage("capi-rev-nope", "main", "a", None).unwrap_err().to_string()
+        );
+        // Null out-parameters are refused before any work.
+        assert_eq!(
+            unsafe {
+                iscrs_transliterate_reverse(
+                    engine, name, name_len, a_lat, a_lat_len,
+                    std::ptr::null_mut(), std::ptr::null_mut(),
+                )
+            },
+            ISCRS_ERR_INVALID_ARGUMENT
+        );
+        assert_eq!(
+            unsafe {
+                iscrs_transliterate_each(
+                    engine, name, name_len, stage, stage_len, a_lat, a_lat_len,
+                    std::ptr::null(), 0, std::ptr::null_mut(), std::ptr::null_mut(),
+                )
+            },
+            ISCRS_ERR_INVALID_ARGUMENT
+        );
+
+        for (ptr, len) in [
+            (name, name_len), (src, src_len), (a_cyr, a_cyr_len), (a_lat, a_lat_len),
+            (stage, stage_len), (b_lat, b_lat_len), (rev_name, rev_len), (nope, nope_len),
+        ] {
             release((ptr, len));
         }
         unsafe { iscrs_engine_free(engine) };
