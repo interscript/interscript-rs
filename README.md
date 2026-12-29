@@ -290,6 +290,12 @@ sha256-verified against `models.yaml` before use.
   provisioned the way the Ruby runtime provisions it (`RABABA_DATA`,
   then the system share directories, as `model-<config>.onnx`) and is
   verified against a pinned sha256 (the release carries no sidecar).
+  Any other config key shaped like an IMF model id (`ara-vocalized-2.0`,
+  `ara-vocalized-small-int8static-2.1`, …) resolves through the
+  models.yaml registry (`SECRYST_INDEX` / `SECRYST_CACHE`): the
+  verified artifact loads once per process and runs as its kind — plane
+  models through the K-pass plane runtime, IMF v1 encoder-decoders
+  through the same greedy decode as `iscrs infer`.
   Without the `ml` feature it is a clean `Unsupported`. The reversed
   document's `rababa_reverse` (harakat stripping) is deterministic.
   `secryst` is not an ISC stage directive.

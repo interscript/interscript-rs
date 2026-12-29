@@ -180,8 +180,14 @@ pub fn load_index(explicit: Option<&str>) -> Result<Index> {
 }
 
 /// §2: return a verified local zip path for `model_id`, downloading
-/// into the cache when needed. Never returns an unverified file.
+/// into the shared cache when needed. Never returns an unverified file.
 pub fn resolve(model_id: &str, index: &Index) -> Result<PathBuf> {
+    resolve_in(model_id, index, &cache_dir())
+}
+
+/// `resolve` against an explicit cache root (the rababa model-id path
+/// threads its own store through here in tests).
+pub fn resolve_in(model_id: &str, index: &Index, cache_root: &Path) -> Result<PathBuf> {
     let canonical = index.canonical_id(model_id);
     let entry = index.models.get(&canonical).ok_or_else(|| {
         model_err(format!(
@@ -190,7 +196,7 @@ pub fn resolve(model_id: &str, index: &Index) -> Result<PathBuf> {
         ))
     })?;
 
-    let target = cache_dir()
+    let target = cache_root
         .join("models")
         .join(&canonical)
         .join(&entry.filename);
