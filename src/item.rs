@@ -2,9 +2,10 @@
 //! `Interscript::Isc::NodeAdapter` from a parsed map.
 
 use crate::stdlib::Prim;
+use serde::{Deserialize, Serialize};
 
 /// A `sub`-rule item tree (`from`, `to`, constraint items).
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Item {
     /// Literal string (Item::String).
     Str(String),
@@ -16,7 +17,11 @@ pub enum Item {
     /// only as Upcase/Downcase (the Ruby adapter raises on the rest).
     Func(FuncName),
     /// Alias reference: `map` for `dep_alias.name` qualified refs.
-    Alias { map: Option<String>, name: String },
+    Alias {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        map: Option<String>,
+        name: String,
+    },
     /// capture(...). `id` is the 1-based regex group number, assigned
     /// by the builder in lookaround assembly order
     /// (before, not_before, from, not_after, after).
@@ -36,7 +41,7 @@ pub enum Item {
     Concat(Vec<Item>),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum FuncName {
     Upcase,
     Downcase,

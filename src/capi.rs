@@ -358,6 +358,37 @@ pub unsafe extern "C" fn iscrs_load_bundle(
     })
 }
 
+/// Load a PRECOMPILED map bundle (`iscrs bundle --compiled` output, or
+/// any `{"format":"interscript-isc-compiled-bundle","version":1,"maps":{...}}`
+/// document), dependency-first. Same contract as [`iscrs_load_bundle`]:
+/// returns [`ISCRS_PARTIAL`] when some maps did not resolve and the rest
+/// loaded; [`iscrs_last_load_report`] carries the report. Only a
+/// malformed document is an error.
+///
+/// # Safety
+///
+/// `json_ptr` must be valid for reads of `json_len` bytes when non-zero.
+#[no_mangle]
+pub unsafe extern "C" fn iscrs_load_compiled_bundle(
+    engine: *mut Handle,
+    json_ptr: *const u8,
+    json_len: usize,
+) -> c_int {
+    guarded(engine, |handle| {
+        let Some(text) = (unsafe { input_str(json_ptr, json_len) }) else {
+            return handle.invalid("null bundle pointer with a non-zero length");
+        };
+        let loaded = handle.core.borrow_mut().load_compiled_bundle_json(&text);
+        let report: LoadReport = match loaded {
+            Ok(report) => report,
+            Err(e) => return handle.fail(e.to_string()),
+        };
+        let code = if report.is_ok() { handle.ok() } else { ISCRS_PARTIAL };
+        handle.last_report = Some(json(&report));
+        code
+    })
+}
+
 /// Load one map source under `name` (the address transliteration uses).
 /// Its dependencies must already be loaded — the error names every one
 /// that is not. Loading an existing name replaces it.
@@ -1095,6 +1126,58 @@ mod tests {
         clean.insert("capi", MAP);
         let (json, json_len) = put(clean.to_json().unwrap().as_bytes());
         assert_eq!(unsafe { iscrs_load_bundle(engine, json, json_len) }, ISCRS_OK);
+        release((json, json_len));
+        unsafe { iscrs_engine_free(engine) };
+    }
+
+    #[test]
+    fn load_compiled_bundle_round_trips_and_reports_partial() {
+        const LIB: &str = r#"system "T:capi-lib:1" { stage main { parallel { sub "z" "w" } } }"#;
+        let mut sources = Bundle::new();
+        sources.insert("capi", MAP);
+        sources.insert("capi-lib", LIB);
+        sources.insert("capi-dep", NEEDS_LIB);
+        let (compiled, report) = crate::compiled::CompiledBundle::compile(&sources);
+        assert!(report.is_ok(), "{:?}", report.failed);
+
+        // A compiled bundle missing its dependency is PARTIAL: the map
+        // that builds loads, the dependent one is named in the report.
+        let mut partial = compiled.clone();
+        partial.maps.remove("capi-lib");
+        let engine = engine();
+        let (json, json_len) = put(partial.to_json().unwrap().as_bytes());
+        assert_eq!(unsafe { iscrs_load_compiled_bundle(engine, json, json_len) }, ISCRS_PARTIAL);
+        assert_eq!(unsafe { iscrs_map_count(engine) }, 1);
+        let cell = Cell::new();
+        let (p, l) = cell.out();
+        assert_eq!(unsafe { iscrs_last_load_report(engine, p, l) }, ISCRS_OK);
+        let report: serde_json::Value = serde_json::from_str(&cell.take()).unwrap();
+        assert_eq!(report["loaded"][0]["name"], "capi");
+        assert_eq!(report["failed"][0][0], "capi-dep");
+        release((json, json_len));
+
+        // The full bundle loads OK over the same engine (the shared
+        // "capi" document is reused, the dependency now resolves).
+        let (json, json_len) = put(compiled.to_json().unwrap().as_bytes());
+        assert_eq!(unsafe { iscrs_load_compiled_bundle(engine, json, json_len) }, ISCRS_OK);
+        assert_eq!(unsafe { iscrs_map_count(engine) }, 3);
+        let (name, name_len) = put(b"capi");
+        let (text, text_len) = put(b"a");
+        assert_eq!(unsafe { iscrs_transliterate(engine, name, name_len, text, text_len, p, l) }, ISCRS_OK);
+        assert_eq!(cell.take(), "b");
+        let (dep, dep_len) = put(b"capi-dep");
+        assert_eq!(unsafe { iscrs_transliterate(engine, dep, dep_len, text, text_len, p, l) }, ISCRS_OK);
+        assert_eq!(cell.take(), "a");
+        release((json, json_len));
+        release((name, name_len));
+        release((dep, dep_len));
+        release((text, text_len));
+
+        // A wrong discriminator is a document error, not a half-load.
+        let (json, json_len) = put(br#"{"format":"nope","version":1,"maps":{}}"#);
+        assert_eq!(unsafe { iscrs_load_compiled_bundle(engine, json, json_len) }, ISCRS_ERR_ENGINE);
+        unsafe { iscrs_last_error(engine, p, l) };
+        assert!(cell.take().contains("expected format"));
         release((json, json_len));
         unsafe { iscrs_engine_free(engine) };
     }

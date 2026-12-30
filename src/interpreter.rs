@@ -29,7 +29,9 @@
 //! * a gsub pass attempts the pattern at every position INCLUDING the
 //!   end (a zero-width pattern produces one final empty match).
 
+use crate::compiled::CompiledBundle;
 use crate::document::{Document, StageItem, Sub};
+use crate::engine::{LoadReport, MapInfo};
 use crate::error::{Error, Result};
 use crate::program::{self, CompiledRule, FirstChars, Vm};
 use std::cell::RefCell;
@@ -58,6 +60,45 @@ impl Runtime {
     /// The load path this runtime resolves maps over.
     pub fn load_path(&self) -> &[PathBuf] {
         &self.load_path
+    }
+
+    /// Preload the maps of a PRECOMPILED bundle (`iscrs bundle
+    /// --compiled`, interscript-rs#87) into this runtime's cache: a
+    /// subsequent `load` / `transliterate` of a name the bundle carries
+    /// returns the prebuilt document without locating or parsing a
+    /// source file. Dependency documents inside the bundle are linked
+    /// by name (shared `Rc`, one per name); a map the bundle lacks
+    /// still resolves through the load path as usual.
+    ///
+    /// Per-map tolerant, like `Engine::load_bundle`: the report names
+    /// any bundle map that could not be materialized (a dependency
+    /// missing from the bundle, a cycle). Nothing is written anywhere.
+    pub fn preload_compiled(&self, bundle: &CompiledBundle) -> LoadReport {
+        let existing = |name: &str| self.cache.borrow().get(name).cloned();
+        let (built, loaded, failed) = crate::compiled::resolve(bundle, &existing);
+        self.install_compiled(built, loaded, failed)
+    }
+
+    /// `preload_compiled` from the JSON document (the parsed bundle is
+    /// consumed: documents move into the cache, no clone).
+    pub fn preload_compiled_json(&self, json: &str) -> Result<LoadReport> {
+        let bundle = CompiledBundle::parse(json)?;
+        let existing = |name: &str| self.cache.borrow().get(name).cloned();
+        let (built, loaded, failed) = crate::compiled::resolve_owned(bundle, &existing);
+        Ok(self.install_compiled(built, loaded, failed))
+    }
+
+    fn install_compiled(
+        &self,
+        built: BTreeMap<String, Rc<Document>>,
+        loaded: Vec<MapInfo>,
+        failed: Vec<(String, String)>,
+    ) -> LoadReport {
+        let mut cache = self.cache.borrow_mut();
+        for (name, doc) in built {
+            cache.insert(name, doc);
+        }
+        LoadReport { loaded, failed }
     }
 
     /// Load (and dependency-close) a map document.
@@ -108,6 +149,11 @@ impl Runtime {
     }
 
     fn load_forward(&self, map_id: &str) -> Result<Rc<Document>> {
+        // A preloaded compiled document (or one the reverse-name path
+        // just asked for) is already built: no locate, no parse.
+        if let Some(doc) = self.cache.borrow().get(map_id) {
+            return Ok(doc.clone());
+        }
         let path = crate::locate::locate(&self.load_path, map_id)?;
         let source = crate::locate::read_map(&path)?;
         let stem = path

@@ -147,6 +147,27 @@ Numbers above are one-shot on a contended host (load average 60–470 during
 the run), roughly 2× the committed 2026-11 baselines. Quote them as
 same-session ratios; re-measure with `tools/wasm-parity/coldstart.mjs`.
 
+### Update (interscript-rs#87): the precompiled artifact channel
+
+The serialization layer the decision above priced is now implemented
+(`src/compiled.rs`, `interscript-isc-compiled-bundle` v1): the built
+`Document` model minus the runtime compile caches, with dependency
+references by name. `iscrs bundle --compiled` writes one from a load
+path; `Engine::load_compiled_bundle(_json)`, wasm `loadCompiledBundle`
+and the C ABI's `iscrs_load_compiled_bundle` read it without the ISC
+grammar (no parse, no builder, no `.parg` compile). The compiled-rule /
+parallel-plan caches are still rebuilt lazily on first use.
+
+Native cold-start CPU (`examples/coldstart.rs`, fresh process per map,
+2,000-char benchmark group head): the ten competitor-benchmark groups
+drop from 8.7–37.7 ms (Hangul: 317 ms) to 0.18–1.05 ms (Hangul: ~7.7 ms,
+of which 2.7 ms artifact parse/preload and 4.7 ms first transliterate —
+the trie build for the 11,172-rule jamo table and the 343-rule MR
+pipeline). The source bundle stays the default wasm channel — the
+compiled format is opt-in and its wasm-side cold start has not been
+re-measured here (the `.parg` compile, 32.7 ms above, is exactly what a
+compiled bundle skips).
+
 ## Size budget (workerd: 128 MB memory)
 
 | artifact | raw | gzip |

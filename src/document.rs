@@ -5,33 +5,45 @@
 use crate::item::Item;
 use crate::program::Compiled;
 use crate::stdlib::Funcall;
+use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Sub {
     pub from: Item,
     pub to: SubTo,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub before: Option<Item>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub not_before: Option<Item>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub after: Option<Item>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub not_after: Option<Item>,
     /// Number of capture groups in regex order
     /// (before, not_before, from, not_after, after).
+    #[serde(default, skip_serializing_if = "is_zero")]
     pub group_count: usize,
     /// Ruby `reverse_run:`: `Some(true)` skips the rule in the forward
     /// direction and runs it in the reversed document (and vice versa).
     /// The ISC grammar cannot express it; only `Document::reverse`
     /// produces it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reverse_run: Option<bool>,
     /// ISC-WF-1 W3: the `when` language guards (§5). Empty = unguarded
     /// (always applicable). A guarded rule applies only when the caller
     /// selects one of these languages.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub when: Vec<String>,
 }
 
-#[derive(Debug, Clone)]
+fn is_zero(n: &usize) -> bool {
+    *n == 0
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum SubTo {
     /// `to upcase` — upcase the whole match.
     Upcase,
@@ -83,7 +95,7 @@ impl Sub {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum StageItem {
     /// parallel { ... } — single simultaneous pass.
     Parallel(Vec<Sub>),
@@ -92,19 +104,22 @@ pub enum StageItem {
     Sequential(Vec<Sub>),
     /// run stage.x / run map.<dep>.stage.x
     Run {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         dep: Option<String>,
         stage: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         reverse_run: Option<bool>,
     },
     /// A stdlib function application.
     Funcall(Funcall),
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Stage {
     pub name: String,
     pub items: Vec<StageItem>,
     /// Ruby `reverse_run:` at stage level (Group#reverse toggles it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reverse_run: Option<bool>,
 }
 
@@ -122,9 +137,16 @@ pub struct Dependency {
     pub alias: Option<String>,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Tests {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub data: Vec<(String, String)>,
+}
+
+impl Tests {
+    pub fn is_empty(&self) -> bool {
+        self.data.is_empty()
+    }
 }
 
 /// A parsed, dependency-resolved map document.

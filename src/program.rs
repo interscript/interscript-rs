@@ -1540,34 +1540,54 @@ impl<'a> Iterator for Candidates<'a> {
 pub(crate) fn build_plan(doc: &Document, rules: &[Sub], language: Option<&str>) -> Result<ParallelPlan> {
     // Ruby: `next if i.reverse_run == true` — skipped rules join
     // neither array.
-    let mut live: Vec<(&Sub, Rc<CompiledRule>)> = Vec::with_capacity(rules.len());
-    for rule in rules {
-        if rule.reverse_run == Some(true) {
-            continue;
-        }
-        live.push((rule, doc.compiled_rule(rule)?));
-    }
+    let mut applicable: Vec<&Sub> = rules
+        .iter()
+        .filter(|rule| rule.reverse_run != Some(true))
+        .collect();
     // W3 §5.2: guard-applicable beats unguarded on the same from. The
     // from-keys (a structural rendering) are only materialized when a
     // guarded rule is actually applicable.
-    let mut applicable: Vec<(&Sub, Rc<CompiledRule>)> = live
-        .into_iter()
-        .filter(|(_, c)| c.guard_applies(language))
-        .collect();
-    if applicable.iter().any(|(_, c)| !c.when.is_empty()) {
+    applicable.retain(|s| s.guard_applies(language));
+    if applicable.iter().any(|s| !s.when.is_empty()) {
         let guarded_froms: BTreeSet<String> = applicable
             .iter()
-            .filter(|(_, c)| !c.when.is_empty())
-            .map(|(s, _)| s.from_key())
+            .filter(|s| !s.when.is_empty())
+            .map(|s| s.from_key())
             .collect();
-        applicable.retain(|(s, c)| !c.when.is_empty() || !guarded_froms.contains(&s.from_key()));
+        applicable.retain(|s| !s.when.is_empty() || !guarded_froms.contains(&s.from_key()));
     }
 
-    let subs: Vec<&Sub> = applicable.iter().map(|(s, _)| *s).collect();
+    // The constraint-free tree path needs NO compiled rule:
+    // `tree_scan` walks the trie directly. It falls to the ordered plan
+    // only when a `to` side carries `any(...)` alternatives AND the
+    // caller enumerates them — so compiling is deferred until then.
+    // A 11k-rule `sub` table (the Hangul jamo decomposition) otherwise
+    // compiled every rule on the first transliteration for nothing.
+    let subs: Vec<&Sub> = applicable.clone();
     let mut tree = build_tree(&subs, doc)?;
-    let tree_has_alts = tree.is_some() && applicable.iter().any(|(_, c)| c.has_alternatives());
+    if let Some(trie) = tree.take() {
+        if !applicable.iter().any(|s| to_has_alternatives(s, doc)) {
+            return Ok(ParallelPlan {
+                tree: Some(trie),
+                tree_has_alts: false,
+                pass_rules: Vec::new(),
+                order: Vec::new(),
+                any: Vec::new(),
+                by_char: Vec::new(),
+            });
+        }
+        tree = Some(trie);
+    }
+
+    // Ordered path: compile the applicable rules (a document memo, so a
+    // rule the tree path above declined to compile pays once here).
+    let live: Vec<(&Sub, Rc<CompiledRule>)> = applicable
+        .iter()
+        .map(|s| doc.compiled_rule(s).map(|c| (*s, c)))
+        .collect::<Result<Vec<_>>>()?;
+    let tree_has_alts = tree.is_some() && live.iter().any(|(_, c)| c.has_alternatives());
     if tree.is_some() && !tree_has_alts {
-        let pass_rules: Vec<Rc<CompiledRule>> = applicable.iter().map(|(_, c)| c.clone()).collect();
+        let pass_rules: Vec<Rc<CompiledRule>> = live.iter().map(|(_, c)| c.clone()).collect();
         return Ok(ParallelPlan {
             tree: tree.take(),
             tree_has_alts: false,
@@ -1577,6 +1597,7 @@ pub(crate) fn build_plan(doc: &Document, rules: &[Sub], language: Option<&str>) 
             by_char: Vec::new(),
         });
     }
+    let applicable = live;
 
     // deterministic_sort_by_max_length: -max_length * 100000 + idx.
     let mut idx: Vec<usize> = (0..applicable.len()).collect();
@@ -1624,6 +1645,57 @@ pub(crate) fn build_plan(doc: &Document, rules: &[Sub], language: Option<&str>) 
         any,
         by_char,
     })
+}
+
+/// Whether a rule's `to` side carries `any(...)` alternatives — the
+/// condition under which `compile_replacement` yields a
+/// `Replacement::Tree` (`CompiledRule::has_alternatives`). Lets the
+/// tree-path decision run before compiling any rule.
+///
+/// Conservative by construction: `true` where the compiler would build a
+/// `Tree` (or may fail building — the caller then compiles and the real
+/// flag decides), never `false` for an item the compiler turns into a
+/// `Tree`. `Item::Alias` is NOT followed into `any()` here because
+/// `build_replacement_tree` treats aliases as plain strings (a `Set`
+/// behind an alias is a compile error there, not a `Tree`), so an alias
+/// that resolves to a set falls through to the compile path.
+fn to_has_alternatives(rule: &Sub, doc: &Document) -> bool {
+    match &rule.to {
+        SubTo::Item(item) => item_has_alternatives(item, doc, 0),
+        _ => false,
+    }
+}
+
+fn item_has_alternatives(item: &Item, doc: &Document, depth: usize) -> bool {
+    if depth > MAX_ALIAS_DEPTH {
+        return false;
+    }
+    match item {
+        Item::Set(entries) => !entries.is_empty(),
+        Item::Range(_, _) => true,
+        Item::Concat(parts) => parts.iter().any(|p| item_has_alternatives(p, doc, depth)),
+        Item::CaptureGroup { inner, .. } | Item::Maybe(inner) | Item::Some(inner) => {
+            item_has_alternatives(inner, doc, depth + 1)
+        }
+        Item::Alias { map, name } => {
+            if map.is_none() {
+                if let Some(prim) = Prim::from_name(name) {
+                    return item_has_alternatives(&Item::Prim(prim), doc, depth);
+                }
+            }
+            match resolve_ref(doc, map.as_deref(), name) {
+                // build_replacement_tree's fallback arm calls
+                // build_replacement on an Alias (no Any recursion) -> Err.
+                // A primitive alias is fine; anything else compiles to an
+                // error, not a Tree.
+                Ok(Some(Item::Prim(prim))) => {
+                    item_has_alternatives(&Item::Prim(*prim), doc, depth + 1)
+                }
+                _ => false,
+            }
+        }
+        _ => false,
+    }
 }
 
 /// `parallel_replace_tree` scan: greedy longest match at each position
@@ -1678,8 +1750,48 @@ pub(crate) struct Trie {
 /// build_item(:par) without raising; every to builds via
 /// build_item(:parstr)). Duplicate from-strings: later rules overwrite
 /// earlier terminals (hash assignment semantics).
+///
+/// The trie is built by inserting the rules in order (the BTreeMap
+/// key-order the Ruby hash kind used produces the same trie: children
+/// stay sorted and a repeated from overwrites its terminal). The plain
+/// `sub "x" "y"` row — the shape of the 11k-rule Hangul jamo table —
+/// touches neither an intermediate map nor an intermediate string copy.
 fn build_tree(rules: &[&Sub], doc: &Document) -> Result<Option<Trie>> {
-    let mut map: BTreeMap<String, String> = BTreeMap::new();
+    // Growable edge lists during the build; right-sized below so the
+    // retained trie carries no slack.
+    let mut grow: Vec<(Vec<(char, u32)>, Option<Rc<str>>)> = vec![(Vec::new(), None)];
+    // Terminals share one handle per distinct replacement string.
+    let mut handles: HashMap<String, Rc<str>> = HashMap::new();
+    fn handle_rc(s: &str, handles: &mut HashMap<String, Rc<str>>) -> Rc<str> {
+        if let Some(rc) = handles.get(s) {
+            return rc.clone();
+        }
+        let rc: Rc<str> = Rc::from(s);
+        handles.insert(s.to_string(), rc.clone());
+        rc
+    }
+    // Insert one key; an empty key is unreachable in the Ruby trie (the
+    // scan only follows char edges) and skipped there too.
+    fn insert(grow: &mut Vec<(Vec<(char, u32)>, Option<Rc<str>>)>, key: &str, repl: &Rc<str>) {
+        if key.is_empty() {
+            return;
+        }
+        let mut node = 0usize;
+        for c in key.chars() {
+            // A binary insert keeps the children sorted whatever the
+            // rule order (the walk is sorted binary search).
+            match grow[node].0.binary_search_by_key(&c, |(k, _)| *k) {
+                Ok(idx) => node = grow[node].0[idx].1 as usize,
+                Err(at) => {
+                    let next = grow.len() as u32;
+                    grow.push((Vec::new(), None));
+                    grow[node].0.insert(at, (c, next));
+                    node = next as usize;
+                }
+            }
+        }
+        grow[node].1 = Some(repl.clone());
+    }
     for rule in rules {
         if rule.before.is_some()
             || rule.not_before.is_some()
@@ -1688,66 +1800,36 @@ fn build_tree(rules: &[&Sub], doc: &Document) -> Result<Option<Trie>> {
         {
             return Ok(None);
         }
-        let to = match &rule.to {
+        let to: Rc<str> = match &rule.to {
+            SubTo::Item(Item::Str(s)) => handle_rc(s, &mut handles),
             SubTo::Item(item) => match build_par_str(item, doc) {
-                Ok(s) => s,
+                Ok(s) => handle_rc(&s, &mut handles),
                 Err(_) => return Ok(None),
             },
             // to upcase/downcase (and the WO19 G6 trio) inside a
             // parallel group has no build_item case (nil replacement) —
             // the tree hash gets nil, matching `Array(nil)` → no keys.
-            SubTo::Upcase | SubTo::Downcase => String::new(),
-            SubTo::Reverse | SubTo::Strip | SubTo::Swapcase => String::new(),
+            SubTo::Upcase | SubTo::Downcase => handle_rc("", &mut handles),
+            SubTo::Reverse | SubTo::Strip | SubTo::Swapcase => handle_rc("", &mut handles),
         };
-        match build_par_from(&rule.from, doc) {
-            Ok(keys) => {
-                for key in keys {
-                    map.insert(key, to.clone());
+        match &rule.from {
+            Item::Str(s) => insert(&mut grow, s, &to),
+            item => match build_par_from(item, doc) {
+                Ok(keys) => {
+                    for key in &keys {
+                        insert(&mut grow, key, &to);
+                    }
                 }
-            }
-            Err(_) => return Ok(None),
+                Err(_) => return Ok(None),
+            },
         }
-    }
-    // The build tree uses growable edge lists; they are right-sized
-    // below so the retained trie carries no slack.
-    struct Grow {
-        children: Vec<(char, u32)>,
-        replacement: Option<Rc<str>>,
-    }
-    let mut grow: Vec<Grow> = vec![Grow { children: Vec::new(), replacement: None }];
-    // Terminals share one handle per distinct replacement string.
-    let mut handles: HashMap<&str, Rc<str>> = HashMap::new();
-    for (from, to) in &map {
-        let chars: Vec<char> = from.chars().collect();
-        // The Ruby trie cannot represent an empty key (the scan only
-        // follows char edges), so it is unreachable there.
-        if chars.is_empty() {
-            continue;
-        }
-        let mut node = 0usize;
-        for c in chars {
-            // Keys arrive in sorted order, so a node's children are
-            // created in increasing char order; a binary insert keeps
-            // the invariant whatever the order.
-            match grow[node].children.binary_search_by_key(&c, |(k, _)| *k) {
-                Ok(idx) => node = grow[node].children[idx].1 as usize,
-                Err(at) => {
-                    let next = grow.len() as u32;
-                    grow.push(Grow { children: Vec::new(), replacement: None });
-                    grow[node].children.insert(at, (c, next));
-                    node = next as usize;
-                }
-            }
-        }
-        let repl = handles
-            .entry(to.as_str())
-            .or_insert_with(|| Rc::from(to.as_str()))
-            .clone();
-        grow[node].replacement = Some(repl);
     }
     let nodes: Vec<TrieNode> = grow
         .into_iter()
-        .map(|g| TrieNode { children: g.children.into_boxed_slice(), replacement: g.replacement })
+        .map(|(children, replacement)| TrieNode {
+            children: children.into_boxed_slice(),
+            replacement,
+        })
         .collect();
     Ok(Some(Trie { nodes }))
 }
@@ -1855,6 +1937,9 @@ fn build_par_from_depth(item: &Item, doc: &Document, depth: usize) -> Result<Vec
 /// build_item(item, :parstr): nth_string collapse, then the :par
 /// string build. `to` in a parallel group must yield ONE string.
 fn build_par_str(item: &Item, doc: &Document) -> Result<String> {
+    if let Item::Str(s) = item {
+        return Ok(s.clone());
+    }
     let collapsed = item.first_string();
     build_par_str_inner(&collapsed, doc, 0)
 }
@@ -2356,10 +2441,14 @@ mod tests {
             reverse_run: None,
             when: Vec::new(),
         };
-        // tree-eligible: longest match wins
+        // tree-eligible: longest match wins. The tree path compiles NO
+        // rule (tree_scan walks the trie directly) — interscript-rs#87.
         let rules = vec![sub(str_item("a"), "1"), sub(str_item("ab"), "2")];
         let plan = build_plan(&doc, &rules, None).unwrap();
         assert!(plan.tree.is_some());
+        assert!(!plan.tree_has_alts);
+        assert!(plan.pass_rules.is_empty(), "tree path compiles nothing");
+        assert!(doc.compiled.borrow().rules.is_empty(), "no compiled rule cached");
         let mut out = Vec::new();
         // "aab": at 0 only `a` applies (the next char is `a`, not `b`);
         // at 1 `ab` is the longest match.
@@ -2383,5 +2472,31 @@ mod tests {
             .collect();
         assert_eq!(hits, vec![2]);
         assert_eq!(plan.candidates(Some('b')).count(), 0);
+
+        // A tree-eligible group whose `to` side carries `any(...)`
+        // alternatives must still compile: the enumeration falls to the
+        // ordered plan and needs the compiled rules.
+        let alt = Sub {
+            from: str_item("a"),
+            to: SubTo::Item(Item::Set(vec![str_item("x"), str_item("y")])),
+            before: None,
+            not_before: None,
+            after: None,
+            not_after: None,
+            group_count: 0,
+            reverse_run: None,
+            when: Vec::new(),
+        };
+        let rules = vec![alt];
+        let cached_before = doc.compiled.borrow().rules.len();
+        let plan = build_plan(&doc, &rules, None).unwrap();
+        assert!(plan.tree.is_some());
+        assert!(plan.tree_has_alts);
+        assert_eq!(plan.pass_rules.len(), 1);
+        assert_eq!(plan.order.len(), 1);
+        assert_eq!(doc.compiled.borrow().rules.len(), cached_before + 1);
+        // The compiled replacement carries the alternatives the ordered
+        // plan enumerates (tests/each.rs exercises the enumeration).
+        assert!(doc.compiled.borrow().rules.values().any(|c| c.has_alternatives()));
     }
 }

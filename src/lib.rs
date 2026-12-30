@@ -33,6 +33,7 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub mod builder;
 #[cfg(feature = "capi")]
 pub mod capi;
+pub mod compiled;
 pub mod detector;
 pub mod document;
 pub mod engine;
@@ -52,6 +53,7 @@ pub mod tree;
 #[cfg(feature = "wasm")]
 pub mod wasm;
 
+pub use compiled::{CompiledBundle, CompiledDocument};
 pub use document::{Document, Stage, StageItem, Sub, SubTo, Tests};
 pub use engine::{Bundle, Engine, MapInfo, TestReport};
 pub use error::{Error, Result};
