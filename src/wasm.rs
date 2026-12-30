@@ -90,6 +90,17 @@ impl Engine {
         Ok(LoadReport::new(self.core.load_bundle(&bundle)))
     }
 
+    /// Load a PRECOMPILED bundle (`iscrs bundle --compiled` output, or
+    /// any `{"format":"interscript-isc-compiled-bundle","version":1,
+    /// "maps":{...}}` document): maps deserialize straight into built
+    /// documents — no ISC parse, no grammar compile. Same dependency-first,
+    /// per-map tolerant report as `loadBundle`.
+    #[wasm_bindgen(js_name = loadCompiledBundle)]
+    pub fn load_compiled_bundle(&mut self, json: &str) -> Result<LoadReport, JsValue> {
+        let report = self.core.load_compiled_bundle_json(json).map_err(into_js)?;
+        Ok(LoadReport::new(report))
+    }
+
     /// `Interscript.transliterate(map, string)` — stage `main`, no
     /// language selection.
     #[wasm_bindgen(js_name = transliterate)]
@@ -358,6 +369,13 @@ pub fn load_map(name: &str, source: &str) -> Result<MapInfo, JsValue> {
 pub fn load_bundle(json: &str) -> Result<LoadReport, JsValue> {
     let bundle = Bundle::parse(json).map_err(into_js)?;
     Ok(LoadReport::new(with_default(|engine| engine.load_bundle(&bundle))))
+}
+
+/// `Engine::loadCompiledBundle` on the process-wide default engine.
+#[wasm_bindgen(js_name = loadCompiledBundle)]
+pub fn load_compiled_bundle(json: &str) -> Result<LoadReport, JsValue> {
+    let report = with_default(|engine| engine.load_compiled_bundle_json(json)).map_err(into_js)?;
+    Ok(LoadReport::new(report))
 }
 
 /// `Engine::transliterate` on the process-wide default engine.

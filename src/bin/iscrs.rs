@@ -57,9 +57,13 @@ fn usage() -> String {
   parse <file-or-dir>...
   parse-all [--root DIR]
   maps-fetch <version> [--dest DIR]   # fetch + verify + unpack the maps corpus release
-  bundle [-o FILE] [map_id...]        # self-contained map bundle (dependency
+  bundle [-o FILE] [--compiled] [map_id...]
+                                      # self-contained map bundle (dependency
                                       # closure; no ids = the whole load path) for
-                                      # the wasm / source-string engine
+                                      # the wasm / source-string engine. --compiled
+                                      # writes the precompiled-document artifact
+                                      # instead of map sources (loads with no ISC
+                                      # parse; interscript-rs#87)
   capture [-o FILE] [--root DIR] [--reverse] [--map-dir DIR]
                                       # golden capture (jsonl); --reverse
                                       # captures the reversed documents
@@ -75,6 +79,9 @@ options:
   --language LANG  ISC-WF-1 W3 language selection for transliterate
                    (guards inert when the map does not declare LANG)
   --json           machine-readable summary lines (test-all/parse-all)
+  --compiled FILE  load a precompiled bundle (`bundle --compiled` output)
+                   before resolving maps; names it carries skip source parsing,
+                   absent ones still load from the load path
 
 environment (IMF commands):
   SECRYST_INDEX    models.yaml index URL or path (default: index-v20)
@@ -93,6 +100,7 @@ fn run(args: &[String]) -> Result<(), CliError> {
     let mut preserve = false;
     let mut pattern: Option<String> = None;
     let mut multiple = false;
+    let mut compiled_path: Option<PathBuf> = None;
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
         match arg.as_str() {
@@ -137,6 +145,18 @@ fn run(args: &[String]) -> Result<(), CliError> {
                         .clone(),
                 );
             }
+            // `bundle --compiled` is the subcommand's own flag (the
+            // command word already sits in `positional`); anywhere else
+            // `--compiled FILE` is the global precompiled-bundle fast path.
+            "--compiled" if positional.first().map(|c| c == "bundle").unwrap_or(false) => {
+                positional.push("--compiled".into())
+            }
+            "--compiled" => {
+                let v = iter
+                    .next()
+                    .ok_or_else(|| CliError::Usage("--compiled needs a FILE".into()))?;
+                compiled_path = Some(PathBuf::from(v));
+            }
             // maps-fetch takes its own --dest; pass it through to the
             // subcommand parser as positionals.
             "--dest" => positional.push("--dest".into()),
@@ -180,7 +200,7 @@ fn run(args: &[String]) -> Result<(), CliError> {
             if rest.len() != 2 {
                 return Err(CliError::Usage("usage: transliterate <map_id> <string>".into()));
             }
-            let rt = Runtime::new(load_path);
+            let rt = open_runtime(load_path, compiled_path.as_deref())?;
             let out = rt.transliterate_stage(&rest[0], &stage, &rest[1], language.as_deref())?;
             println!("{out}");
         }
@@ -188,7 +208,7 @@ fn run(args: &[String]) -> Result<(), CliError> {
             if rest.len() != 2 {
                 return Err(CliError::Usage("usage: reverse <map_id> <string>".into()));
             }
-            let rt = Runtime::new(load_path);
+            let rt = open_runtime(load_path, compiled_path.as_deref())?;
             let doc = rt.load(&rest[0])?;
             let reversed = interscript_rs::reverse::reverse_document(&doc)?;
             let out = interscript_rs::interpreter::execute_stage_pub(
@@ -203,7 +223,7 @@ fn run(args: &[String]) -> Result<(), CliError> {
             if rest.len() != 2 {
                 return Err(CliError::Usage("usage: each <map_id> <string>".into()));
             }
-            let rt = Runtime::new(load_path);
+            let rt = open_runtime(load_path, compiled_path.as_deref())?;
             rt.transliterate_each_stage(
                 &rest[0],
                 &stage,
@@ -220,7 +240,7 @@ fn run(args: &[String]) -> Result<(), CliError> {
                     "usage: detect <source> <destination> [--pattern GLOB] [--multiple]".into(),
                 ));
             }
-            let rt = Runtime::new(load_path);
+            let rt = open_runtime(load_path, compiled_path.as_deref())?;
             let ranked = rt.detect(&rest[0], &rest[1], pattern.as_deref());
             if multiple {
                 for d in &ranked {
@@ -244,7 +264,7 @@ fn run(args: &[String]) -> Result<(), CliError> {
             if rest.is_empty() {
                 return Err(CliError::Usage("usage: test <map_id>...".into()));
             }
-            let rt = Runtime::new(load_path);
+            let rt = open_runtime(load_path, compiled_path.as_deref())?;
             let mut total_pass = 0usize;
             let mut total_fail = 0usize;
             for map in rest {
@@ -264,7 +284,7 @@ fn run(args: &[String]) -> Result<(), CliError> {
         "test-all" => {
             let root = root_from_rest(rest)?;
             let maps = list_isc(&root);
-            let rt = Runtime::new(load_path);
+            let rt = open_runtime(load_path, compiled_path.as_deref())?;
             let mut maps_with_tests = 0usize;
             let mut maps_run = 0usize;
             let mut total_pass = 0usize;
@@ -407,7 +427,23 @@ fn run(args: &[String]) -> Result<(), CliError> {
     Ok(())
 }
 
-/// `iscrs bundle [-o FILE] [map_id...]` — the packer side of the wasm
+/// Open the runtime the commands run on, preloading the `--compiled`
+/// bundle when one was given: the maps it carries skip locate+parse,
+/// the rest still resolve through the load path.
+fn open_runtime(load_path: Vec<PathBuf>, compiled: Option<&Path>) -> Result<Runtime, CliError> {
+    let rt = Runtime::new(load_path);
+    if let Some(path) = compiled {
+        let json = std::fs::read_to_string(path)
+            .map_err(|e| CliError::Runtime(Error::Io(format!("{}: {e}", path.display()))))?;
+        let report = rt.preload_compiled_json(&json)?;
+        for (name, error) in &report.failed {
+            eprintln!("compiled: skipped {name}: {error}");
+        }
+    }
+    Ok(rt)
+}
+
+/// `iscrs bundle [-o FILE] [--compiled] [map_id...]` — the packer side of the wasm
 /// artifact channel: the load path (or the named maps plus their
 /// dependency closure) as one self-contained
 /// `{"format":"interscript-isc-bundle",...}` document that
@@ -420,15 +456,17 @@ fn run(args: &[String]) -> Result<(), CliError> {
 fn cmd_bundle(rest: &[String], load_path: &[PathBuf]) -> interscript_rs::Result<()> {
     let mut out_path: Option<PathBuf> = None;
     let mut roots: Vec<String> = Vec::new();
+    let mut compiled = false;
     let mut it = rest.iter();
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "-o" => {
-                let value = it
-                    .next()
-                    .ok_or_else(|| Error::Io("usage: bundle [-o FILE] [map_id...]".into()))?;
+                let value = it.next().ok_or_else(|| {
+                    Error::Io("usage: bundle [-o FILE] [--compiled] [map_id...]".into())
+                })?;
                 out_path = Some(PathBuf::from(value));
             }
+            "--compiled" => compiled = true,
             other if other.starts_with("--") => {
                 return Err(Error::Io(format!("unknown option {other}")));
             }
@@ -436,8 +474,37 @@ fn cmd_bundle(rest: &[String], load_path: &[PathBuf]) -> interscript_rs::Result<
         }
     }
 
-    let bundle = interscript_rs::locate::collect_bundle(load_path, &roots)?;
-    let json = bundle.to_json()?;
+    let source_bundle = interscript_rs::locate::collect_bundle(load_path, &roots)?;
+    let (json, maps, skipped) = if compiled {
+        // The precompiled-document artifact: same closure, built
+        // documents serialized instead of map sources. Built per-map
+        // tolerant like `Engine::load_bundle`, but a requested root
+        // that failed to build is an error — the artifact would
+        // silently lack what was asked for.
+        let (artifact, report) = interscript_rs::CompiledBundle::compile(&source_bundle);
+        if !roots.is_empty() {
+            let root_failures: Vec<String> = report
+                .failed
+                .iter()
+                .filter(|(name, _)| roots.contains(name))
+                .map(|(name, err)| format!("{name}: {err}"))
+                .collect();
+            if !root_failures.is_empty() {
+                return Err(Error::MapLogic(format!(
+                    "compiled bundle: requested map(s) did not build: {}",
+                    root_failures.join("; ")
+                )));
+            }
+        }
+        for (name, err) in &report.failed {
+            eprintln!("compiled: skipped {name}: {err}");
+        }
+        let maps = artifact.maps.len();
+        (artifact.to_json()?, maps, report.failed.len())
+    } else {
+        let maps = source_bundle.maps.len();
+        (source_bundle.to_json()?, maps, 0)
+    };
     let bytes = json.len();
     match out_path {
         Some(path) => std::fs::write(&path, json).map_err(|e| {
@@ -445,11 +512,13 @@ fn cmd_bundle(rest: &[String], load_path: &[PathBuf]) -> interscript_rs::Result<
         })?,
         None => println!("{json}"),
     }
-    eprintln!(
-        "bundle: {} maps, {bytes} bytes ({})",
-        bundle.maps.len(),
-        if roots.is_empty() { "whole load path" } else { "named roots + dependency closure" }
-    );
+    let scope =
+        if roots.is_empty() { "whole load path" } else { "named roots + dependency closure" };
+    if compiled {
+        eprintln!("compiled bundle: {maps} maps, {bytes} bytes ({scope}, {skipped} skipped)");
+    } else {
+        eprintln!("bundle: {maps} maps, {bytes} bytes ({scope})");
+    }
     Ok(())
 }
 fn list_isc(root: &Path) -> Vec<PathBuf> {

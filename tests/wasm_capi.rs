@@ -50,13 +50,14 @@ use wasmtime::{Caller, Config, Engine as WasmEngine, ExternType, Instance, Linke
 
 const CORPUS: &str = "tests/corpus";
 const GOLDEN: &str = "tests/golden/isc-wf0.jsonl";
-const EXPORTS: [&str; 20] = [
+const EXPORTS: [&str; 21] = [
     "iscrs_version",
     "iscrs_engine_new",
     "iscrs_engine_free",
     "iscrs_alloc",
     "iscrs_free",
     "iscrs_load_bundle",
+    "iscrs_load_compiled_bundle",
     "iscrs_load_map",
     "iscrs_last_load_report",
     "iscrs_transliterate",

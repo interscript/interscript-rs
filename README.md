@@ -117,9 +117,12 @@ iscrs infer <artifact_zip_or_model_id> <string> [--preserve]
                                                        # or plane-kind K-pass decode
                                                        # (--preserve pins user marks)
 iscrs conformance <fixture_file_or_dir> [<artifact_dir>]  # frozen vectors, byte-exact
-iscrs bundle [-o FILE] [map_id...]                       # self-contained map bundle
+iscrs bundle [-o FILE] [--compiled] [map_id...]
+                                                       # self-contained map bundle
                                                        # (dependency closure; no ids =
-                                                       # the whole load path)
+                                                       # the whole load path).
+                                                       # --compiled writes built
+                                                       # documents instead of ISC sources
 ```
 
 Load path: `--maps DIR` (repeatable), else `$ISCRS_MAPS`
@@ -127,6 +130,36 @@ Load path: `--maps DIR` (repeatable), else `$ISCRS_MAPS`
 (`../maps/maps` + `../maps/libs`). Resolution order per directory is
 `.isc` then `.iml` then `.imp` — `Interscript.locate` parity;
 legacy `.imp` maps are rejected with a clear error.
+
+`--compiled FILE` (global option) preloads a precompiled bundle before
+resolving maps: the maps it carries skip locate + parse, the rest still
+load from the load path.
+
+### Precompiled map bundles (the cold-start fast path)
+
+`iscrs bundle --compiled [-o FILE] [map_id...]` writes the same closure
+as `iscrs bundle`, but each map is the parsed + built `Document` model
+(`interscript-isc-compiled-bundle`, v1 JSON) instead of its ISC source.
+Loading it — `Engine::load_compiled_bundle(_json)`,
+`Runtime::preload_compiled(_json)`, wasm `loadCompiledBundle`, C ABI
+`iscrs_load_compiled_bundle`, CLI `--compiled FILE` — deserializes the
+model directly: no ISC parse, no builder pass, no grammar compile. The
+compiled-rule / parallel-plan caches are not serialized; they rebuild
+lazily on first use (and the constraint-free parallel tree path
+compiles nothing). Dependency links travel by name and stay shared as
+one `Rc<Document>` per name.
+
+The parse is the whole cold-start cost today: a 30 KiB map is 20–38 ms
+of parser CPU; the Hangul closure parses a 290 KiB source whose
+`sub` table has 11,172 rules (11,198 lines) for ~280 ms. The artifact
+replaces that with deserialization: the nine non-Hangul competitor
+benchmark groups land at 0.18–1.05 ms CPU, Hangul at ~7–9 ms CPU
+(read 0.4 + artifact parse/preload 2.7 + first transliterate 3.3–4.8:
+trie build for the 11,172-rule jamo table and the 343-rule MR
+pipeline), from 9.8–37.7 ms / 317 ms. Measurements and method:
+[`examples/coldstart.rs`](examples/coldstart.rs). Side effects: none —
+the artifact is written only to the explicit `-o` path; no cache
+directory is created anywhere.
 
 ## WebAssembly: `@interscript/engine-wasm`
 
@@ -140,8 +173,9 @@ epic (rs#61): the fast engine (rs#62) made consumable everywhere.
   sources instead of a load path. Dependency-first bundle loading, per-map
   tolerant with a report.
 - `src/wasm.rs` (feature `wasm`) — the wasm-bindgen facade: `Engine` plus
-  module-level `loadBundle` / `transliterate` / `transliterateEach` /
-  `transliterateReverse` / `runMapTests` / `mapDependencies`. `wasm-opt -Oz`,
+  module-level `loadBundle` / `loadCompiledBundle` / `transliterate` /
+  `transliterateEach` / `transliterateReverse` / `runMapTests` /
+  `mapDependencies`. `wasm-opt -Oz`,
   **2.43 MiB** (gzip in [tools/wasm/README.md](tools/wasm/README.md)).
 - `src/capi.rs` (feature `capi`) — the same engine behind a **C ABI**
   (`iscrs_*`, `extern "C"`), for hosts that embed the module in wasmtime
@@ -156,7 +190,9 @@ epic (rs#61): the fast engine (rs#62) made consumable everywhere.
 - `iscrs bundle` packs the artifact (map sources, verbatim) — the
   measured decision to ship sources rather than pre-parsed documents, the
   cold-start numbers and the workerd 128 MB budget arithmetic are in
-  [tools/wasm/README.md](tools/wasm/README.md).
+  [tools/wasm/README.md](tools/wasm/README.md). `iscrs bundle --compiled`
+  adds the pre-parsed artifact channel (`CompiledBundle`,
+  interscript-rs#87) for hosts that want the cold-start fast path.
 - Parity is recorded, not asserted: 200 golden rows through native CLI,
   Node, headless Chromium and workerd — one sha256 on all four
   (`tools/wasm-parity/parity.mjs`); the C ABI in wasmtime joins that
@@ -168,6 +204,7 @@ node tools/wasm-parity/parity.mjs all              # native vs node vs browser v
 node tools/wasm-parity/coldstart.mjs --maps 50     # cold start + linear memory
 node tools/wasm-parity/capi-vs-bindgen.mjs random  # the C ABI in wasmtime vs the JS glue, byte for byte
 cargo test --release --test engine                 # the engine, natively
+cargo test --release --test compiled               # precompiled-bundle parity
 cargo test --no-default-features --features capi --test wasm_capi   # the C ABI, in wasmtime
 ```
 

@@ -2,12 +2,13 @@
 //! and the stage-level functions (`upcase`, `separate`, `compose`, ...).
 
 use crate::error::{Error, Result};
+use serde::{Deserialize, Serialize};
 use unicode_normalization::UnicodeNormalization;
 
 /// Zero-width and character-class primitives reachable from the ISC
 /// grammar (`zw_primitive` rule) plus the Stdlib aliases they resolve
 /// to. Values mirror `Interscript::Stdlib::ALIASES`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Prim {
     /// \b — Unicode-aware word boundary (Ruby \b is Unicode; \w is not).
     Boundary,
@@ -151,15 +152,17 @@ pub fn is_ruby_word_char(ch: char) -> bool {
 /// Stage-level function calls (`rule(:string_case_directive)`,
 /// `separate_directive`, ...). `to`-side `upcase`/`downcase` in sub
 /// rules are handled by the matcher, not here.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Funcall {
     pub name: FuncallName,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub kwargs: Vec<(String, String)>,
     /// Ruby `reverse_run:` (skipped forward / run reversed).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reverse_run: Option<bool>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum FuncallName {
     Upcase,
     Downcase,

@@ -26,6 +26,7 @@
 //! or as a self-contained closure (`load_bundle`), which builds the
 //! whole set dependency-first.
 
+use crate::compiled::CompiledBundle;
 use crate::document::Document;
 use crate::error::{Error, Result};
 use crate::tree::TNode;
@@ -174,7 +175,7 @@ pub struct MapInfo {
 }
 
 impl MapInfo {
-    fn of(name: &str, doc: &Document) -> MapInfo {
+    pub(crate) fn of(name: &str, doc: &Document) -> MapInfo {
         let mut dependencies: Vec<String> = doc.imports.iter().map(|d| d.name.clone()).collect();
         dependencies.extend(doc.dep_aliases.keys().cloned());
         dependencies.sort();
@@ -356,6 +357,45 @@ impl Engine {
     pub fn load_bundle_json(&mut self, json: &str) -> Result<LoadReport> {
         let bundle = Bundle::parse(json)?;
         Ok(self.load_bundle(&bundle))
+    }
+
+    /// Load every map of a PRECOMPILED bundle (`iscrs bundle --compiled`,
+    /// interscript-rs#87), dependency-first and with no ISC parse: each
+    /// map's built document is deserialized and linked to the bundle's
+    /// other documents by name. Maps already loaded are shared (one
+    /// document per name, like `load_bundle`); the report semantics are
+    /// `load_bundle`'s — per-map tolerant, failures named.
+    pub fn load_compiled_bundle(&mut self, bundle: &CompiledBundle) -> LoadReport {
+        let existing = |name: &str| self.docs.get(name).cloned();
+        let (built, loaded, failed) = crate::compiled::resolve(bundle, &existing);
+        self.install_compiled(built, loaded, failed)
+    }
+
+    /// `load_compiled_bundle` from the JSON document. Only a malformed
+    /// compiled bundle is an `Err` — per-map problems are in the report.
+    /// The parsed bundle is consumed: its documents move into the model
+    /// (no clone).
+    pub fn load_compiled_bundle_json(&mut self, json: &str) -> Result<LoadReport> {
+        let bundle = CompiledBundle::parse(json)?;
+        let existing = |name: &str| self.docs.get(name).cloned();
+        let (built, loaded, failed) = crate::compiled::resolve_owned(bundle, &existing);
+        Ok(self.install_compiled(built, loaded, failed))
+    }
+
+    fn install_compiled(
+        &mut self,
+        built: BTreeMap<String, Rc<Document>>,
+        loaded: Vec<MapInfo>,
+        failed: Vec<(String, String)>,
+    ) -> LoadReport {
+        for (name, doc) in built {
+            self.failures.remove(&name);
+            self.docs.insert(name, doc);
+        }
+        for (name, err) in &failed {
+            self.failures.insert(name.clone(), err.clone());
+        }
+        LoadReport { loaded, failed }
     }
 
     fn resolved_imports(

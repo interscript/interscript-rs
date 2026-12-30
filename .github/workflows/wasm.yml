@@ -77,6 +77,12 @@ jobs:
       - name: Engine suite (native)
         run: cargo test --release --test engine
 
+      # The precompiled map artifact (interscript-rs#87): round-trip,
+      # dependency resolution and source-vs-compiled parity on the
+      # vendored corpus (the golden leg skips without the maps checkout).
+      - name: Precompiled bundle suite (native)
+        run: cargo test --release --test compiled
+
       # The acceptance test for the C ABI: the built modules instantiated
       # in wasmtime (the way wasmtime-rb / wasmtime-py embed them), the
       # vendored corpus and random inputs replayed against the native
