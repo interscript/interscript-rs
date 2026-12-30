@@ -267,6 +267,29 @@ Artifacts are never committed; they resolve from `SECRYST_CACHE`
 (`~/.cache/secryst`, the shared layout) or an explicit artifact dir,
 sha256-verified against `models.yaml` before use.
 
+## Map-level ML: `rababa config:` capability matrix
+
+`rababa config: "<key>"` resolves `<key>` in two steps (the contract in
+`interscript-models/SPEC.md` §6):
+
+1. a registered legacy config (`"200"`) runs the CBHG model unchanged;
+2. otherwise a key shaped like an IMF model id (`-`-separated,
+   `[A-Za-z0-9._-]`) resolves through the `models.yaml` index
+   (`SECRYST_INDEX` / `SECRYST_CACHE`, verified cache hit or
+   sha256-verified download — never a bare URL). The artifact's
+   `metadata.yaml` picks the runtime: `kind: plane` runs the K-pass plane
+   model (vocalize from scratch), everything else the IMF v1 greedy
+   decode (the `iscrs infer` run). Precision is part of the model id
+   (`-fp16`, `int8static`, …); the §3 artifact contract still applies.
+
+Unshaped keys keep the legacy `no rababa config registered under "…"`
+error without touching the index.
+
+| build | `rababa config: "200"` | `rababa config: "<model-id>"` | `rababa_reverse` |
+|---|---|---|---|
+| native default (`ml` + `fetch`, `iscrs` CLI) | yes (provisions the CBHG model) | yes — plane or IMF v1, verified index channel | yes |
+| `--no-default-features`, `wasm32` (`wasm`, `capi`), embedded hosts | `Unsupported` (named error) | `Unsupported` (named error) | yes (deterministic, no model) |
+
 ## Known gaps (slice 2)
 
 - **Batched/beam decode and KV-cache decode are not implemented** —
