@@ -200,14 +200,16 @@ pub fn reverse_sub(sub: &Sub) -> Result<Sub> {
         SubTo::Downcase => (item_upcase(&sub.from)?, SubTo::Upcase),
         // WO19 G6: the reverse_function map omits the trio (Ruby crashes
         // on `Funcall#reverse` for them), so a reverse run over a rule
-        // carrying one raises instead of inventing an inverse.
-        SubTo::Reverse | SubTo::Strip | SubTo::Swapcase => {
+        // carrying one raises instead of inventing an inverse. title_case
+        // (IS-1 v2 R10.1) has no reverse either.
+        SubTo::Reverse | SubTo::Strip | SubTo::Swapcase | SubTo::TitleCase => {
             return Err(Error::Unsupported(format!(
                 "fn literal {} has no reverse (the Ruby reverse_function map omits it)",
                 match &sub.to {
                     SubTo::Reverse => "reverse",
                     SubTo::Strip => "strip",
-                    _ => "swapcase",
+                    SubTo::Swapcase => "swapcase",
+                    _ => "title_case",
                 }
             )))
         }

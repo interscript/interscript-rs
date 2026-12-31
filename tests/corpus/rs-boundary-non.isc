@@ -1,0 +1,9 @@
+# IS-1 v2 R7.3 — `non_boundary` is the grammar-token synonym of
+# `non_word_boundary` (`\B`).
+
+system "T:rs-boundary-non:1" {
+  stage main { sub non_boundary "|" }
+  tests {
+    "ab cd" -> "a|b c|d"
+  }
+}

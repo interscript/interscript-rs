@@ -1,0 +1,10 @@
+# IS-1 v2 R7.2 — `word_boundary` is the grammar-token synonym of
+# `boundary` (`\b`). Before the fix `Prim::from_name` rejected it as an
+# unknown primitive at load.
+
+system "T:rs-boundary-word:1" {
+  stage main { sub word_boundary "|" }
+  tests {
+    "a b" -> "|a| |b|"
+  }
+}

@@ -41,7 +41,10 @@ pub enum Prim {
 impl Prim {
     pub fn from_name(name: &str) -> Option<Prim> {
         Some(match name {
-            "boundary" => Prim::Boundary,
+            // IS-1 v2 R7.2/R7.3: grammar-token synonyms of the boundary
+            // primitives (`word_boundary` == `boundary`, `non_boundary`
+            // == `non_word_boundary`).
+            "boundary" | "word_boundary" => Prim::Boundary,
             "non_boundary" | "non_word_boundary" => Prim::NonWordBoundary,
             "line_start" => Prim::LineStart,
             "line_end" => Prim::LineEnd,

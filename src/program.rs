@@ -41,7 +41,7 @@
 use crate::document::{Document, Sub, SubTo};
 use crate::error::{Error, Result};
 use crate::item::Item;
-use crate::stdlib::{ruby_strip_set, swapcase, Prim};
+use crate::stdlib::{ruby_strip_set, swapcase, title_case, Prim};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::rc::Rc;
 
@@ -113,6 +113,7 @@ const _: () = assert!(std::mem::size_of::<Inst>() <= 16);
 enum Replacement {
     Upcase,
     Downcase,
+    TitleCase,
     Reverse,
     Strip,
     Swapcase,
@@ -616,6 +617,7 @@ fn compile_replacement(to: &SubTo, doc: &Document) -> Result<Replacement> {
     Ok(match to {
         SubTo::Upcase => Replacement::Upcase,
         SubTo::Downcase => Replacement::Downcase,
+        SubTo::TitleCase => Replacement::TitleCase,
         SubTo::Reverse => Replacement::Reverse,
         SubTo::Strip => Replacement::Strip,
         SubTo::Swapcase => Replacement::Swapcase,
@@ -984,7 +986,10 @@ fn output_chars(replacement: std::result::Result<&Replacement, &Box<Error>>) -> 
     match replacement {
         Err(_) => {}
         Ok(Replacement::Reverse | Replacement::Strip) => {}
-        Ok(Replacement::Upcase | Replacement::Downcase | Replacement::Swapcase) => return None,
+        Ok(Replacement::Upcase
+        | Replacement::Downcase
+        | Replacement::TitleCase
+        | Replacement::Swapcase) => return None,
         Ok(Replacement::Segs(segs)) => {
             for seg in segs {
                 if let RepSeg::Lit(s) = seg {
@@ -1221,6 +1226,10 @@ impl Vm {
         match rep {
             Replacement::Upcase => out.extend(chars[pos..end].iter().collect::<String>().to_uppercase().chars()),
             Replacement::Downcase => out.extend(chars[pos..end].iter().collect::<String>().to_lowercase().chars()),
+            Replacement::TitleCase => {
+                let s: String = chars[pos..end].iter().collect();
+                out.extend(title_case(s, " ").chars());
+            }
             Replacement::Reverse => out.extend(chars[pos..end].iter().rev()),
             Replacement::Strip => {
                 let s: String = chars[pos..end].iter().collect();
@@ -1698,6 +1707,54 @@ fn item_has_alternatives(item: &Item, doc: &Document, depth: usize) -> bool {
     }
 }
 
+/// The replacement attached to a trie terminal: a literal string, or a
+/// `to` fn literal applied to the matched text (IS-1 v2 R10.1).
+#[derive(Clone)]
+enum TrieRepl {
+    Str(Rc<str>),
+    Fn(TrieFn),
+}
+
+/// The six `to` fn literals (R10.1), compact so the trie does not carry
+/// a whole `SubTo::Item`.
+#[derive(Clone, Copy)]
+enum TrieFn {
+    Upcase,
+    Downcase,
+    TitleCase,
+    Reverse,
+    Strip,
+    Swapcase,
+}
+
+impl TrieFn {
+    /// Apply the fn literal to the matched chars — the same semantics as
+    /// `Replacement::*` in `Vm::emit`.
+    fn apply(self, matched: &[char], out: &mut Vec<char>) {
+        match self {
+            TrieFn::Upcase => {
+                out.extend(matched.iter().collect::<String>().to_uppercase().chars())
+            }
+            TrieFn::Downcase => {
+                out.extend(matched.iter().collect::<String>().to_lowercase().chars())
+            }
+            TrieFn::TitleCase => {
+                let s: String = matched.iter().collect();
+                out.extend(title_case(s, " ").chars());
+            }
+            TrieFn::Reverse => out.extend(matched.iter().rev()),
+            TrieFn::Strip => {
+                let s: String = matched.iter().collect();
+                out.extend(s.trim_matches(|c| ruby_strip_set(c)).chars());
+            }
+            TrieFn::Swapcase => {
+                let s: String = matched.iter().collect();
+                out.extend(swapcase(s).chars());
+            }
+        }
+    }
+}
+
 /// `parallel_replace_tree` scan: greedy longest match at each position
 /// (no end-of-string attempt — the trie cannot match empty).
 pub(crate) fn tree_scan(trie: &Trie, chars: &[char], out: &mut Vec<char>) {
@@ -1706,7 +1763,7 @@ pub(crate) fn tree_scan(trie: &Trie, chars: &[char], out: &mut Vec<char>) {
     let mut i = 0usize;
     while i < len {
         let mut node = 0usize;
-        let mut matched: Option<(usize, &Rc<str>)> = None;
+        let mut matched: Option<(usize, &TrieRepl)> = None;
         let mut j = 0usize;
         while i + j < len {
             let c = chars[i + j];
@@ -1724,7 +1781,11 @@ pub(crate) fn tree_scan(trie: &Trie, chars: &[char], out: &mut Vec<char>) {
         }
         match matched {
             Some((mlen, repl)) => {
-                out.extend(repl.chars());
+                match repl {
+                    TrieRepl::Str(s) => out.extend(s.chars()),
+                    // R10.1: the fn literal applies to the matched chars.
+                    TrieRepl::Fn(f) => f.apply(&chars[i..i + mlen], out),
+                }
                 i += mlen;
             }
             None => {
@@ -1738,7 +1799,7 @@ pub(crate) fn tree_scan(trie: &Trie, chars: &[char], out: &mut Vec<char>) {
 /// A char-trie node: sorted (char, child) edges, right-sized.
 struct TrieNode {
     children: Box<[(char, u32)]>,
-    replacement: Option<Rc<str>>,
+    replacement: Option<TrieRepl>,
 }
 
 pub(crate) struct Trie {
@@ -1759,7 +1820,7 @@ pub(crate) struct Trie {
 fn build_tree(rules: &[&Sub], doc: &Document) -> Result<Option<Trie>> {
     // Growable edge lists during the build; right-sized below so the
     // retained trie carries no slack.
-    let mut grow: Vec<(Vec<(char, u32)>, Option<Rc<str>>)> = vec![(Vec::new(), None)];
+    let mut grow: Vec<(Vec<(char, u32)>, Option<TrieRepl>)> = vec![(Vec::new(), None)];
     // Terminals share one handle per distinct replacement string.
     let mut handles: HashMap<String, Rc<str>> = HashMap::new();
     fn handle_rc(s: &str, handles: &mut HashMap<String, Rc<str>>) -> Rc<str> {
@@ -1772,7 +1833,7 @@ fn build_tree(rules: &[&Sub], doc: &Document) -> Result<Option<Trie>> {
     }
     // Insert one key; an empty key is unreachable in the Ruby trie (the
     // scan only follows char edges) and skipped there too.
-    fn insert(grow: &mut Vec<(Vec<(char, u32)>, Option<Rc<str>>)>, key: &str, repl: &Rc<str>) {
+    fn insert(grow: &mut Vec<(Vec<(char, u32)>, Option<TrieRepl>)>, key: &str, repl: &TrieRepl) {
         if key.is_empty() {
             return;
         }
@@ -1800,17 +1861,21 @@ fn build_tree(rules: &[&Sub], doc: &Document) -> Result<Option<Trie>> {
         {
             return Ok(None);
         }
-        let to: Rc<str> = match &rule.to {
-            SubTo::Item(Item::Str(s)) => handle_rc(s, &mut handles),
+        let to: TrieRepl = match &rule.to {
+            SubTo::Item(Item::Str(s)) => TrieRepl::Str(handle_rc(s, &mut handles)),
             SubTo::Item(item) => match build_par_str(item, doc) {
-                Ok(s) => handle_rc(&s, &mut handles),
+                Ok(s) => TrieRepl::Str(handle_rc(&s, &mut handles)),
                 Err(_) => return Ok(None),
             },
-            // to upcase/downcase (and the WO19 G6 trio) inside a
-            // parallel group has no build_item case (nil replacement) —
-            // the tree hash gets nil, matching `Array(nil)` → no keys.
-            SubTo::Upcase | SubTo::Downcase => handle_rc("", &mut handles),
-            SubTo::Reverse | SubTo::Strip | SubTo::Swapcase => handle_rc("", &mut handles),
+            // R10.1: a `to` fn literal travels the trie as a callable
+            // applied to the matched key; duplicate froms still resolve
+            // last-declared-wins (later rules overwrite terminals).
+            SubTo::Upcase => TrieRepl::Fn(TrieFn::Upcase),
+            SubTo::Downcase => TrieRepl::Fn(TrieFn::Downcase),
+            SubTo::TitleCase => TrieRepl::Fn(TrieFn::TitleCase),
+            SubTo::Reverse => TrieRepl::Fn(TrieFn::Reverse),
+            SubTo::Strip => TrieRepl::Fn(TrieFn::Strip),
+            SubTo::Swapcase => TrieRepl::Fn(TrieFn::Swapcase),
         };
         match &rule.from {
             Item::Str(s) => insert(&mut grow, s, &to),
