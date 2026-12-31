@@ -84,7 +84,7 @@ options:
                    absent ones still load from the load path
 
 environment (IMF commands):
-  SECRYST_INDEX    models.yaml index URL or path (default: index-v20)
+  SECRYST_INDEX    models.yaml index URL or path (default: index-v21)
   SECRYST_CACHE    artifact cache dir (default: ~/.cache/secryst)"#
         .to_string()
 }
