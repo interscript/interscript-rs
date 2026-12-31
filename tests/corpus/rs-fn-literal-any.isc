@@ -1,0 +1,11 @@
+# IS-1 v2 R10.1 (tst-up-1) — a `to` fn literal over an any-class from
+# in a parallel block applies the function to each matched character.
+# Before the fix the rs tree path replaced the match with "" (the fn
+# literal had no build_item case).
+
+system "T:rs-fn-literal-any:1" {
+  stage main { parallel { sub { from any("a".."c") to upcase } } }
+  tests {
+    "abc" -> "ABC"
+  }
+}

@@ -1,0 +1,19 @@
+# IS-1 v2 R10.1 — the same six fn literals in a parallel block (trie
+# path): the matched key is passed to the function. The trie carries a
+# callable replacement, so the block stays on the tree path.
+
+system "T:rs-fn-literal-parallel:1" {
+  stage main {
+    parallel {
+      sub "a" upcase
+      sub "B" downcase
+      sub "cd" reverse
+      sub " e " strip
+      sub "fG" swapcase
+      sub "hi" title_case
+    }
+  }
+  tests {
+    "aBcd e fGhi" -> "AbdceFgHi"
+  }
+}

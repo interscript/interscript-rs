@@ -1,0 +1,19 @@
+# IS-1 v2 R10.1 — sequential `to` fn literals apply the function to the
+# MATCHED text (upcase/downcase/title_case/reverse/strip/swapcase).
+# Before the WO80 §15 item-4 fix, Ruby raised NoMethodError on the
+# fn-literal path in `to`, ts/py no-op'd in parallel, and rs rejected
+# title_case as an item.
+
+system "T:rs-fn-literal-to:1" {
+  stage main {
+    sub "a" upcase
+    sub "B" downcase
+    sub "cd" reverse
+    sub " e " strip
+    sub "fG" swapcase
+    sub "hi" title_case
+  }
+  tests {
+    "aBcd e fGhi" -> "AbdceFgHi"
+  }
+}

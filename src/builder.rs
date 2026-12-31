@@ -428,11 +428,12 @@ impl<'a> Ctx<'a> {
         }
 
         // `to`: the upcase/downcase functions plus the WO19 G6 trio
-        // (reverse/strip/swapcase) become SubTo targets
-        // (Sub#initialize); other functions crash the Ruby adapter.
+        // (reverse/strip/swapcase) and title_case become SubTo targets
+        // (R10.1: the fn is applied to the matched text).
         let to_target = match &to {
             Item::Func(FuncName::Upcase) => SubTo::Upcase,
             Item::Func(FuncName::Downcase) => SubTo::Downcase,
+            Item::Func(FuncName::TitleCase) => SubTo::TitleCase,
             Item::Func(FuncName::Reverse) => SubTo::Reverse,
             Item::Func(FuncName::Strip) => SubTo::Strip,
             Item::Func(FuncName::Swapcase) => SubTo::Swapcase,
@@ -627,17 +628,16 @@ impl<'a> Ctx<'a> {
                     return match name.as_str() {
                         "upcase" => Ok(Item::Func(FuncName::Upcase)),
                         "downcase" => Ok(Item::Func(FuncName::Downcase)),
-                        // WO19 G6: the three new fn literals are usable
-                        // as `to` targets (SubTo dispatches them with the
-                        // plain String semantics of ruby
-                        // Stdlib::Functions).
+                        // IS-1 v2 R10.1: a `to` fn literal applies the
+                        // function to the matched text. title_case joins
+                        // the WO19 G6 trio as a SubTo target.
+                        "title_case" => Ok(Item::Func(FuncName::TitleCase)),
                         "reverse" => Ok(Item::Func(FuncName::Reverse)),
                         "strip" => Ok(Item::Func(FuncName::Strip)),
                         "swapcase" => Ok(Item::Func(FuncName::Swapcase)),
-                        // title_case as an item is not usable as a `to`
-                        // target (the Ruby adapter raises); it can only
-                        // appear inside any(...), which the corpus does
-                        // not exercise.
+                        // A fn literal in any other position is not a
+                        // value (Ruby raises; TS/Py reject as a named
+                        // from-position error).
                         other => Err(Error::MapLogic(format!(
                             "function item {other:?} is not supported in this position"
                         ))),

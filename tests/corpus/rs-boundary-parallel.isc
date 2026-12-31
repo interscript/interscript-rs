@@ -1,0 +1,17 @@
+# IS-1 v2 R7.2/R7.3 — both boundary synonyms resolve inside a parallel
+# block (the re-only primitives force the megaregexp path).
+
+system "T:rs-boundary-parallel:1" {
+  stage main {
+    parallel {
+      sub { from "d" + word_boundary to "D" }
+      sub { from "a" + non_boundary to "A" }
+    }
+  }
+  tests {
+    "d a" -> "D a"
+    "da" -> "da"
+    "ab" -> "Ab"
+    "a b" -> "a b"
+  }
+}

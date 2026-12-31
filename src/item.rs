@@ -45,6 +45,9 @@ pub enum Item {
 pub enum FuncName {
     Upcase,
     Downcase,
+    /// IS-1 v2 R10.1: `to title_case` — title-case the matched text
+    /// (Ruby Stdlib::Functions.title_case, default word separator).
+    TitleCase,
     /// WO19 G6: the reverse fn literal as a `to` target
     /// (Ruby Stdlib::Functions.reverse = String#reverse).
     Reverse,

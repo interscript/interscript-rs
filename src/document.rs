@@ -49,6 +49,9 @@ pub enum SubTo {
     Upcase,
     /// `to downcase` — downcase the whole match.
     Downcase,
+    /// IS-1 v2 R10.1: `to title_case` — title-case the match
+    /// (Ruby Stdlib::Functions.title_case, default word separator).
+    TitleCase,
     /// WO19 G6: `to reverse` — reverse the whole match
     /// (Ruby Stdlib::Functions.reverse = String#reverse).
     Reverse,
