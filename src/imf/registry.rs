@@ -18,7 +18,7 @@ use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
-const DEFAULT_INDEX_URL: &str = "https://github.com/interscript/interscript-models/releases/download/index-v21/models-index.yaml";
+const DEFAULT_INDEX_URL: &str = "https://github.com/interscript/interscript-models/releases/download/index-v22/models-index.yaml";
 const ENV_INDEX: &str = "SECRYST_INDEX";
 const ENV_CACHE: &str = "SECRYST_CACHE";
 
@@ -78,7 +78,7 @@ pub fn cache_dir() -> PathBuf {
     home.join(".cache").join("secryst")
 }
 
-/// The index source: `SECRYST_INDEX`, then the default index-v21 URL.
+/// The index source: `SECRYST_INDEX`, then the default index-v22 URL.
 fn index_source(explicit: Option<&str>) -> String {
     explicit
         .map(str::to_string)
@@ -306,4 +306,20 @@ fn download_parts(parts: &[Part], dest: &Path) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_index_url_pins_github_release_asset() {
+        // exact pin: the default must resolve a published index release
+        // asset (with its .sha256 sidecar), never raw or a moving branch.
+        assert_eq!(
+            DEFAULT_INDEX_URL,
+            "https://github.com/interscript/interscript-models/releases/download/index-v22/models-index.yaml"
+        );
+        assert!(!DEFAULT_INDEX_URL.contains("raw.githubusercontent"));
+    }
 }
