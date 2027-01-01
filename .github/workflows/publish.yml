@@ -39,7 +39,7 @@ jobs:
       - name: Publish to crates.io
         run: cargo publish --allow-dirty --token ${{ steps.auth.outputs.token }}
       # Everything below runs AFTER a successful publish and must never
-      # gate it. Org supply-chain layer (SOTA-2027): every release ships a
+      # gate it. Org supply-chain layer: every release ships a
       # CycloneDX 1.6 JSON SBOM + sha256 sidecar (house sidecar pattern)
       # and build provenance attestations (gh attestation-compatible).
       - name: Emit CycloneDX SBOM (cargo-cyclonedx)
